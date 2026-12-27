@@ -14,9 +14,11 @@ jobs:
 
       - name: Install latest arduino-cli
         run: |
-          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-          "$HOME/bin/arduino-cli" version
+          BINDIR="$PWD/bin"
+          mkdir -p "$BINDIR"
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR="$BINDIR" sh
+          echo "$BINDIR" >> "$GITHUB_PATH"
+          "$BINDIR/arduino-cli" version
 
       - name: Configure ESP8266 board package
         run: |
