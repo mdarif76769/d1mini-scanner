@@ -25,7 +25,7 @@ jobs:
       - name: Compile to BIN
         run: |
           mkdir -p build_out
-          arduino-cli compile --fqbn esp8266:esp8266:d1_mini --export-dir build_out D1MiniScanner/D1MiniScanner.ino
+          arduino-cli compile --fqbn esp8266:esp8266:d1_mini --export-dir build_out src/src.ino
 
       - name: Upload BIN artifact
         uses: actions/upload-artifact@v4
