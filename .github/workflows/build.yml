@@ -12,8 +12,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install arduino-cli
-        uses: arduino/setup-arduino-cli@v1
+      - name: Install latest arduino-cli
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/arduino-cli" version
 
       - name: Configure ESP8266 board package
         run: |
@@ -25,7 +28,8 @@ jobs:
       - name: Compile to BIN
         run: |
           mkdir -p build_out
-          arduino-cli compile --fqbn esp8266:esp8266:d1_mini --export-dir build_out src/src.ino
+          arduino-cli compile --fqbn esp8266:esp8266:d1_mini --output-dir build_out D1MiniScanner/D1MiniScanner.ino
+          ls -la build_out
 
       - name: Upload BIN artifact
         uses: actions/upload-artifact@v4
