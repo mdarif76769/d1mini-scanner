@@ -3,6 +3,9 @@
 #include <DNSServer.h>
 #include <lwip/napt.h>
 #include <lwip/dns.h>
+extern "C" {
+  #include "user_interface.h"
+}
 
 #define NAPT 1024
 #define NAPT_PORT 64
@@ -34,7 +37,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>LuxRelay D1 Mini — Repeater</title>
+<title>LuxRelay D1 Mini — Analyzer</title>
 <style>
   :root {
     --bg: #07060a;
@@ -54,7 +57,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
     color: var(--text);
     padding: 16px;
   }
-  .wrap { max-width: 900px; margin: 0 auto; }
+  .wrap { max-width: 960px; margin: 0 auto; }
   .card {
     background: var(--card);
     border: 1px solid var(--border);
@@ -67,8 +70,12 @@ const char PAGE_HTML[] PROGMEM = R"=====(
   .title-row { display: flex; align-items: center; gap: 10px; }
   h1 { margin: 0; font-size: 1.25rem; color: var(--gold); }
   h3 { margin: 0 0 10px; font-size: 1rem; color: var(--gold); display: flex; align-items: center; gap: 8px; }
-  .muted { color: var(--muted); font-size: 0.85rem; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  .muted { color: var(--muted); font-size: 0.84rem; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-top: 12px; }
+  .kpi { background: var(--card-2); border: 1px solid var(--border); border-radius: 12px; padding: 11px; }
+  .kpi-l { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; }
+  .kpi-v { font-size: 1.08rem; font-weight: 700; margin-top: 4px; color: var(--gold); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; }
   label { display: block; font-size: 0.8rem; color: var(--muted); margin: 8px 0 4px; }
   input {
     width: 100%; padding: 10px 12px; border-radius: 10px;
@@ -82,13 +89,16 @@ const char PAGE_HTML[] PROGMEM = R"=====(
   }
   button.ghost { background: var(--card-2); color: var(--gold); border: 1px solid var(--border); }
   .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; min-width: 480px; }
-  th, td { padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.08); text-align: left; font-size: 0.88rem; }
-  th { color: var(--gold); font-size: 0.78rem; text-transform: uppercase; }
+  table { width: 100%; border-collapse: collapse; min-width: 520px; }
+  th, td { padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.08); text-align: left; font-size: 0.86rem; }
+  th { color: var(--gold); font-size: 0.75rem; text-transform: uppercase; }
+  .bar-bg { width: 100%; height: 10px; background: rgba(255,255,255,0.08); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #c99a34, #f5dc95); }
   .status-box {
     margin-top: 10px; padding: 10px 12px; border-radius: 10px;
-    background: rgba(230,195,106,0.1); border: 1px solid var(--border); font-size: 0.88rem;
+    background: rgba(230,195,106,0.1); border: 1px solid var(--border); font-size: 0.86rem;
   }
+  .note { margin-top: 8px; font-size: 0.78rem; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -101,7 +111,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
         </svg>
         <div>
           <h1>LuxRelay D1 Mini</h1>
-          <div class="muted">AP + STA NAT Repeater • 192.168.4.1</div>
+          <div class="muted">AP + STA Relay & Signal Analyzer • 192.168.4.1</div>
         </div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -109,17 +119,18 @@ const char PAGE_HTML[] PROGMEM = R"=====(
         <button class="ghost" onclick="refreshStatus()">Refresh</button>
       </div>
     </div>
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-l">Upstream (STA)</div><div class="kpi-v" id="kSta">-</div></div>
+      <div class="kpi"><div class="kpi-l">NAPT Relay</div><div class="kpi-v" id="kNapt">-</div></div>
+      <div class="kpi"><div class="kpi-l">Connected Clients</div><div class="kpi-v" id="kClients">0</div></div>
+      <div class="kpi"><div class="kpi-l">Free Heap</div><div class="kpi-v" id="kHeap">-</div></div>
+    </div>
     <div class="status-box" id="status">Loading...</div>
   </div>
 
   <div class="grid">
     <div class="card">
-      <h3>
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
-        </svg>
-        Connect Upstream (STA)
-      </h3>
+      <h3>Connect Upstream (STA)</h3>
       <label>Target SSID</label>
       <input id="staSsid" placeholder="Home_WiFi_SSID">
       <label>Password</label>
@@ -128,12 +139,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
     </div>
 
     <div class="card">
-      <h3>
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M12 2v4M4.93 4.93l2.83 2.83M19.07 4.93l-2.83 2.83"/><circle cx="12" cy="14" r="5"/>
-        </svg>
-        Customize Access Point (AP)
-      </h3>
+      <h3>Customize Access Point (AP)</h3>
       <label>AP SSID</label>
       <input id="apSsid" placeholder="LuxRelay_D1Mini">
       <label>AP Password (8+ chars or blank)</label>
@@ -143,21 +149,41 @@ const char PAGE_HTML[] PROGMEM = R"=====(
   </div>
 
   <div class="card">
-    <h3>Available Networks</h3>
+    <h3>Connected Clients (AP)</h3>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>SSID</th><th>Ch</th><th>Security</th><th>RSSI</th><th>Action</th></tr></thead>
-        <tbody id="rows"><tr><td colspan="5">Scanning...</td></tr></tbody>
+        <thead><tr><th>#</th><th>MAC Address</th><th>Watchlist</th></tr></thead>
+        <tbody id="clientRows"><tr><td colspan="3">No clients connected</td></tr></tbody>
+      </table>
+    </div>
+    <div class="note">নোট: ESP8266-এ প্রতি ডিভাইসের লাইভ Mbps কাউন্টার বা হার্ডওয়্যার MAC ব্লকিং সাপোর্ট নেই; Watchlist শুধু প্যানেলে চিহ্নিত করার জন্য।</div>
+  </div>
+
+  <div class="card">
+    <h3>Network Analyzer (RSSI & Channels)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>SSID</th><th>Ch</th><th>Security</th><th>RSSI</th><th>Signal</th><th>Action</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="6">Scanning...</td></tr></tbody>
       </table>
     </div>
   </div>
 </div>
 
 <script>
+var watchSet = {};
 function esc(s) {
   return String(s).replace(/[&<>"']/g, function(c) {
     return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];
   });
+}
+function rssiPct(rssi) {
+  var p = Math.max(5, Math.min(100, (rssi + 95) * 2));
+  return Math.round(p);
+}
+function toggleWatch(mac) {
+  watchSet[mac] = !watchSet[mac];
+  refreshStatus();
 }
 function pickSsid(encoded) {
   document.getElementById('staSsid').value = decodeURIComponent(encoded);
@@ -165,32 +191,51 @@ function pickSsid(encoded) {
 }
 function refreshStatus() {
   fetch('/api/status').then(function(r){ return r.json(); }).then(function(d) {
-    var sta = d.sta_connected ? (d.sta_ssid + ' (' + d.sta_ip + ')') : 'Disconnected';
-    var napt = d.napt_enabled ? 'ON' : 'OFF';
+    document.getElementById('kSta').textContent = d.sta_connected ? d.sta_ip : 'Offline';
+    document.getElementById('kNapt').textContent = d.napt_enabled ? 'ON' : 'OFF';
+    document.getElementById('kClients').textContent = d.clients.length;
+    document.getElementById('kHeap').textContent = (d.heap / 1024).toFixed(1) + ' KB';
     document.getElementById('status').textContent =
-      'STA: ' + sta + ' | AP: ' + d.ap_ssid + ' | NAPT: ' + napt + ' | Heap: ' + (d.heap / 1024).toFixed(1) + ' KB | ' + d.message;
+      'STA: ' + (d.sta_connected ? (d.sta_ssid + ' (' + d.sta_ip + ')') : 'Disconnected') +
+      ' | AP: ' + d.ap_ssid + ' | ' + d.message;
     var apInput = document.getElementById('apSsid');
     if (!apInput.value) apInput.value = d.ap_ssid;
+
+    var ctb = document.getElementById('clientRows');
+    if (!d.clients.length) {
+      ctb.innerHTML = '<tr><td colspan="3">No clients connected</td></tr>';
+    } else {
+      var ch = '';
+      for (var i = 0; i < d.clients.length; i++) {
+        var mac = d.clients[i];
+        var flagged = watchSet[mac] ? 'Flagged' : 'Normal';
+        ch += '<tr><td>' + (i + 1) + '</td><td>' + esc(mac) + '</td><td>' +
+          '<button class="ghost" onclick="toggleWatch(\'' + esc(mac) + '\')">' + flagged + '</button></td></tr>';
+      }
+      ctb.innerHTML = ch;
+    }
   });
 }
 function scanNetworks() {
   var tb = document.getElementById('rows');
-  tb.innerHTML = '<tr><td colspan="5">Scanning channels...</td></tr>';
+  tb.innerHTML = '<tr><td colspan="6">Scanning channels...</td></tr>';
   fetch('/api/scan').then(function(r){ return r.json(); }).then(function(d) {
     d.networks.sort(function(a, b){ return b.rssi - a.rssi; });
     if (!d.networks.length) {
-      tb.innerHTML = '<tr><td colspan="5">No networks found</td></tr>';
+      tb.innerHTML = '<tr><td colspan="6">No networks found</td></tr>';
       return;
     }
     var html = '';
     for (var i = 0; i < d.networks.length; i++) {
       var n = d.networks[i];
       var label = n.ssid ? n.ssid : '[Hidden]';
+      var pct = rssiPct(n.rssi);
       html += '<tr>' +
         '<td>' + esc(label) + '</td>' +
         '<td>' + n.channel + '</td>' +
         '<td>' + esc(n.enc) + '</td>' +
         '<td>' + n.rssi + ' dBm</td>' +
+        '<td style="min-width:110px"><div class="bar-bg"><div class="bar-fill" style="width:' + pct + '%"></div></div></td>' +
         '<td><button class="ghost" onclick="pickSsid(\'' + encodeURIComponent(n.ssid || '') + '\')">Use</button></td>' +
       '</tr>';
     }
@@ -243,16 +288,11 @@ String escapeJson(const String& s) {
   return out;
 }
 
-void forwardDnsToUpstream() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  IPAddress dns1 = WiFi.dnsIP(0);
-  IPAddress dns2 = WiFi.dnsIP(1);
-  if (dns1 != INADDR_NONE && dns1 != IPAddress(0, 0, 0, 0)) {
-    dhcps_set_dns(1, &dns1);
-  }
-  if (dns2 != INADDR_NONE && dns2 != IPAddress(0, 0, 0, 0)) {
-    dhcps_set_dns(2, &dns2);
-  }
+String macToString(const uint8_t* mac) {
+  char buf[18];
+  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(buf);
 }
 
 void enableNatRelay() {
@@ -266,7 +306,6 @@ void enableNatRelay() {
     }
   }
   ip_napt_enable_no(SOFTAP_IF, 1);
-  forwardDnsToUpstream();
   if (dnsActive) {
     dnsServer.stop();
     dnsActive = false;
@@ -292,6 +331,18 @@ void handleRoot() {
 
 void handleStatus() {
   bool connected = (WiFi.status() == WL_CONNECTED);
+  struct station_info* info = wifi_softap_get_station_info();
+  String clientsJson = "[";
+  bool first = true;
+  while (info != nullptr) {
+    if (!first) clientsJson += ",";
+    clientsJson += "\"" + macToString(info->bssid) + "\"";
+    first = false;
+    info = STAILQ_NEXT(info, next);
+  }
+  clientsJson += "]";
+  wifi_softap_free_station_info();
+
   String json = "{";
   json += "\"sta_connected\":" + String(connected ? "true" : "false") + ",";
   json += "\"sta_ssid\":\"" + escapeJson(connected ? WiFi.SSID() : targetStaSSID) + "\",";
@@ -300,6 +351,7 @@ void handleStatus() {
   json += "\"ap_ip\":\"" + apIP.toString() + "\",";
   json += "\"napt_enabled\":" + String(naptEnabled ? "true" : "false") + ",";
   json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
+  json += "\"clients\":" + clientsJson + ",";
   json += "\"message\":\"" + escapeJson(statusMsg) + "\"";
   json += "}";
   server.send(200, "application/json", json);
@@ -354,7 +406,6 @@ void handleApUpdate() {
     WiFi.softAP(currentApSSID.c_str());
   }
   if (WiFi.status() == WL_CONNECTED) {
-    forwardDnsToUpstream();
     ip_napt_enable_no(SOFTAP_IF, 1);
     naptEnabled = true;
   }
