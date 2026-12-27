@@ -1,6 +1,11 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <DNSServer.h>
+#include <lwip/napt.h>
+#include <lwip/dns.h>
+
+#define NAPT 1024
+#define NAPT_PORT 64
 
 const char* AP_DEFAULT_SSID = "LuxRelay_D1Mini";
 const char* AP_DEFAULT_PASS = "12345678";
@@ -19,6 +24,9 @@ String targetStaPass = "";
 String statusMsg = "Ready in AP+STA Relay Mode";
 unsigned long lastConnectTry = 0;
 bool staConnectPending = false;
+bool dnsActive = false;
+bool naptEnabled = false;
+bool naptInitDone = false;
 
 const char PAGE_HTML[] PROGMEM = R"=====(
 <!DOCTYPE html>
@@ -26,7 +34,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>LuxRelay D1 Mini</title>
+<title>LuxRelay D1 Mini — Repeater</title>
 <style>
   :root {
     --bg: #07060a;
@@ -35,23 +43,25 @@ const char PAGE_HTML[] PROGMEM = R"=====(
     --text: #f7f2e7;
     --muted: #b9ad94;
     --gold: #e6c36a;
+    --ok: #4ade80;
+    --warn: #fbbf24;
     --border: rgba(230, 195, 106, 0.28);
   }
   * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
   body {
     margin: 0;
-    background: radial-gradient(circle at 15% 10%, rgba(230,195,106,0.14), transparent 45%), var(--bg);
+    background: radial-gradient(circle at 15% 10%, rgba(230,195,106,0.16), transparent 45%), var(--bg);
     color: var(--text);
     padding: 16px;
   }
-  .wrap { max-width: 880px; margin: 0 auto; }
+  .wrap { max-width: 900px; margin: 0 auto; }
   .card {
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 16px;
     padding: 16px;
     margin-bottom: 14px;
-    box-shadow: 0 14px 32px rgba(0,0,0,0.35);
+    box-shadow: 0 14px 32px rgba(0,0,0,0.38);
   }
   .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
   .title-row { display: flex; align-items: center; gap: 10px; }
@@ -91,7 +101,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
         </svg>
         <div>
           <h1>LuxRelay D1 Mini</h1>
-          <div class="muted">AP + STA Relay Panel • 192.168.4.1</div>
+          <div class="muted">AP + STA NAT Repeater • 192.168.4.1</div>
         </div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -114,7 +124,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
       <input id="staSsid" placeholder="Home_WiFi_SSID">
       <label>Password</label>
       <input id="staPass" type="password" placeholder="Wi-Fi Password">
-      <div style="margin-top:10px"><button onclick="connectUpstream()">Connect</button></div>
+      <div style="margin-top:10px"><button onclick="connectUpstream()">Connect & Relay</button></div>
     </div>
 
     <div class="card">
@@ -122,7 +132,7 @@ const char PAGE_HTML[] PROGMEM = R"=====(
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M12 2v4M4.93 4.93l2.83 2.83M19.07 4.93l-2.83 2.83"/><circle cx="12" cy="14" r="5"/>
         </svg>
-        Customize AP
+        Customize Access Point (AP)
       </h3>
       <label>AP SSID</label>
       <input id="apSsid" placeholder="LuxRelay_D1Mini">
@@ -156,8 +166,9 @@ function pickSsid(encoded) {
 function refreshStatus() {
   fetch('/api/status').then(function(r){ return r.json(); }).then(function(d) {
     var sta = d.sta_connected ? (d.sta_ssid + ' (' + d.sta_ip + ')') : 'Disconnected';
+    var napt = d.napt_enabled ? 'ON' : 'OFF';
     document.getElementById('status').textContent =
-      'STA: ' + sta + ' | AP: ' + d.ap_ssid + ' | Heap: ' + (d.heap / 1024).toFixed(1) + ' KB | ' + d.message;
+      'STA: ' + sta + ' | AP: ' + d.ap_ssid + ' | NAPT: ' + napt + ' | Heap: ' + (d.heap / 1024).toFixed(1) + ' KB | ' + d.message;
     var apInput = document.getElementById('apSsid');
     if (!apInput.value) apInput.value = d.ap_ssid;
   });
@@ -232,6 +243,49 @@ String escapeJson(const String& s) {
   return out;
 }
 
+void forwardDnsToUpstream() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  IPAddress dns1 = WiFi.dnsIP(0);
+  IPAddress dns2 = WiFi.dnsIP(1);
+  if (dns1 != INADDR_NONE && dns1 != IPAddress(0, 0, 0, 0)) {
+    dhcps_set_dns(1, &dns1);
+  }
+  if (dns2 != INADDR_NONE && dns2 != IPAddress(0, 0, 0, 0)) {
+    dhcps_set_dns(2, &dns2);
+  }
+}
+
+void enableNatRelay() {
+  if (WiFi.status() != WL_CONNECTED || naptEnabled) return;
+  if (!naptInitDone) {
+    if (ip_napt_init(NAPT, NAPT_PORT) == ERR_OK) {
+      naptInitDone = true;
+    } else {
+      statusMsg = "NAPT init failed";
+      return;
+    }
+  }
+  ip_napt_enable_no(SOFTAP_IF, 1);
+  forwardDnsToUpstream();
+  if (dnsActive) {
+    dnsServer.stop();
+    dnsActive = false;
+  }
+  naptEnabled = true;
+  statusMsg = "Relay NAPT Active via " + WiFi.SSID();
+}
+
+void disableNatRelay() {
+  if (naptEnabled) {
+    ip_napt_enable_no(SOFTAP_IF, 0);
+    naptEnabled = false;
+  }
+  if (!dnsActive) {
+    dnsServer.start(DNS_PORT, "*", apIP);
+    dnsActive = true;
+  }
+}
+
 void handleRoot() {
   server.send_P(200, "text/html", PAGE_HTML);
 }
@@ -244,6 +298,7 @@ void handleStatus() {
   json += "\"sta_ip\":\"" + (connected ? WiFi.localIP().toString() : "0.0.0.0") + "\",";
   json += "\"ap_ssid\":\"" + escapeJson(currentApSSID) + "\",";
   json += "\"ap_ip\":\"" + apIP.toString() + "\",";
+  json += "\"napt_enabled\":" + String(naptEnabled ? "true" : "false") + ",";
   json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"message\":\"" + escapeJson(statusMsg) + "\"";
   json += "}";
@@ -272,6 +327,7 @@ void handleStaConnect() {
   }
   targetStaSSID = server.arg("ssid");
   targetStaPass = server.arg("pass");
+  disableNatRelay();
   WiFi.disconnect();
   WiFi.begin(targetStaSSID.c_str(), targetStaPass.c_str());
   staConnectPending = true;
@@ -297,6 +353,11 @@ void handleApUpdate() {
     currentApPass = "";
     WiFi.softAP(currentApSSID.c_str());
   }
+  if (WiFi.status() == WL_CONNECTED) {
+    forwardDnsToUpstream();
+    ip_napt_enable_no(SOFTAP_IF, 1);
+    naptEnabled = true;
+  }
   statusMsg = "AP updated to " + currentApSSID;
   server.send(200, "application/json", "{\"message\":\"" + escapeJson(statusMsg) + "\"}");
 }
@@ -309,6 +370,7 @@ void setup() {
   WiFi.softAP(currentApSSID.c_str(), currentApPass.c_str());
 
   dnsServer.start(DNS_PORT, "*", apIP);
+  dnsActive = true;
 
   server.on("/", handleRoot);
   server.on("/api/status", handleStatus);
@@ -324,13 +386,21 @@ void setup() {
 }
 
 void loop() {
-  dnsServer.processNextRequest();
+  if (dnsActive) {
+    dnsServer.processNextRequest();
+  }
   server.handleClient();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    enableNatRelay();
+  } else if (naptEnabled) {
+    disableNatRelay();
+  }
 
   if (staConnectPending && millis() - lastConnectTry > 10000) {
     staConnectPending = false;
     if (WiFi.status() == WL_CONNECTED) {
-      statusMsg = "Connected to " + WiFi.SSID() + " (" + WiFi.localIP().toString() + ")";
+      enableNatRelay();
     } else {
       statusMsg = "STA connection failed/timeout. Check SSID or password.";
     }
