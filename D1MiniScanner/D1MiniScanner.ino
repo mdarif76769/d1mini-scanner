@@ -3,7 +3,7 @@
 #include <DNSServer.h>
 
 const char* AP_DEFAULT_SSID = "LuxRelay_D1Mini";
-const char* AP_DEFAULT_PASS = "12345678"; // অন্তত ৮ অক্ষর; খোলা রাখতে চাইলে "" করো
+const char* AP_DEFAULT_PASS = "12345678";
 const byte DNS_PORT = 53;
 
 IPAddress apIP(192, 168, 4, 1);
@@ -19,6 +19,198 @@ String targetStaPass = "";
 String statusMsg = "Ready in AP+STA Relay Mode";
 unsigned long lastConnectTry = 0;
 bool staConnectPending = false;
+
+const char PAGE_HTML[] PROGMEM = R"=====(
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LuxRelay D1 Mini</title>
+<style>
+  :root {
+    --bg: #07060a;
+    --card: #14111a;
+    --card-2: #1f1a28;
+    --text: #f7f2e7;
+    --muted: #b9ad94;
+    --gold: #e6c36a;
+    --border: rgba(230, 195, 106, 0.28);
+  }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 15% 10%, rgba(230,195,106,0.14), transparent 45%), var(--bg);
+    color: var(--text);
+    padding: 16px;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px;
+    margin-bottom: 14px;
+    box-shadow: 0 14px 32px rgba(0,0,0,0.35);
+  }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .title-row { display: flex; align-items: center; gap: 10px; }
+  h1 { margin: 0; font-size: 1.25rem; color: var(--gold); }
+  h3 { margin: 0 0 10px; font-size: 1rem; color: var(--gold); display: flex; align-items: center; gap: 8px; }
+  .muted { color: var(--muted); font-size: 0.85rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  label { display: block; font-size: 0.8rem; color: var(--muted); margin: 8px 0 4px; }
+  input {
+    width: 100%; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+  }
+  button {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: linear-gradient(135deg, #f2d586, #c99a34);
+    color: #151006; border: 0; border-radius: 10px; padding: 9px 13px;
+    font-weight: 700; cursor: pointer;
+  }
+  button.ghost { background: var(--card-2); color: var(--gold); border: 1px solid var(--border); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 480px; }
+  th, td { padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.08); text-align: left; font-size: 0.88rem; }
+  th { color: var(--gold); font-size: 0.78rem; text-transform: uppercase; }
+  .status-box {
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+    background: rgba(230,195,106,0.1); border: 1px solid var(--border); font-size: 0.88rem;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="head">
+      <div class="title-row">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#e6c36a" stroke-width="2">
+          <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19" r="1.5"/>
+        </svg>
+        <div>
+          <h1>LuxRelay D1 Mini</h1>
+          <div class="muted">AP + STA Relay Panel • 192.168.4.1</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button onclick="scanNetworks()">Scan Wi-Fi</button>
+        <button class="ghost" onclick="refreshStatus()">Refresh</button>
+      </div>
+    </div>
+    <div class="status-box" id="status">Loading...</div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+        </svg>
+        Connect Upstream (STA)
+      </h3>
+      <label>Target SSID</label>
+      <input id="staSsid" placeholder="Home_WiFi_SSID">
+      <label>Password</label>
+      <input id="staPass" type="password" placeholder="Wi-Fi Password">
+      <div style="margin-top:10px"><button onclick="connectUpstream()">Connect</button></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2v4M4.93 4.93l2.83 2.83M19.07 4.93l-2.83 2.83"/><circle cx="12" cy="14" r="5"/>
+        </svg>
+        Customize AP
+      </h3>
+      <label>AP SSID</label>
+      <input id="apSsid" placeholder="LuxRelay_D1Mini">
+      <label>AP Password (8+ chars or blank)</label>
+      <input id="apPass" type="password" placeholder="12345678">
+      <div style="margin-top:10px"><button class="ghost" onclick="updateAp()">Save AP</button></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Available Networks</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>SSID</th><th>Ch</th><th>Security</th><th>RSSI</th><th>Action</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="5">Scanning...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, function(c) {
+    return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];
+  });
+}
+function pickSsid(encoded) {
+  document.getElementById('staSsid').value = decodeURIComponent(encoded);
+  document.getElementById('staPass').focus();
+}
+function refreshStatus() {
+  fetch('/api/status').then(function(r){ return r.json(); }).then(function(d) {
+    var sta = d.sta_connected ? (d.sta_ssid + ' (' + d.sta_ip + ')') : 'Disconnected';
+    document.getElementById('status').textContent =
+      'STA: ' + sta + ' | AP: ' + d.ap_ssid + ' | Heap: ' + (d.heap / 1024).toFixed(1) + ' KB | ' + d.message;
+    var apInput = document.getElementById('apSsid');
+    if (!apInput.value) apInput.value = d.ap_ssid;
+  });
+}
+function scanNetworks() {
+  var tb = document.getElementById('rows');
+  tb.innerHTML = '<tr><td colspan="5">Scanning channels...</td></tr>';
+  fetch('/api/scan').then(function(r){ return r.json(); }).then(function(d) {
+    d.networks.sort(function(a, b){ return b.rssi - a.rssi; });
+    if (!d.networks.length) {
+      tb.innerHTML = '<tr><td colspan="5">No networks found</td></tr>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < d.networks.length; i++) {
+      var n = d.networks[i];
+      var label = n.ssid ? n.ssid : '[Hidden]';
+      html += '<tr>' +
+        '<td>' + esc(label) + '</td>' +
+        '<td>' + n.channel + '</td>' +
+        '<td>' + esc(n.enc) + '</td>' +
+        '<td>' + n.rssi + ' dBm</td>' +
+        '<td><button class="ghost" onclick="pickSsid(\'' + encodeURIComponent(n.ssid || '') + '\')">Use</button></td>' +
+      '</tr>';
+    }
+    tb.innerHTML = html;
+  });
+}
+function connectUpstream() {
+  var body = new URLSearchParams({
+    ssid: document.getElementById('staSsid').value,
+    pass: document.getElementById('staPass').value
+  });
+  fetch('/api/sta', { method: 'POST', body: body })
+    .then(function(r){ return r.json(); })
+    .then(function(d){ document.getElementById('status').textContent = d.message; setTimeout(refreshStatus, 2500); });
+}
+function updateAp() {
+  var body = new URLSearchParams({
+    ssid: document.getElementById('apSsid').value,
+    pass: document.getElementById('apPass').value
+  });
+  fetch('/api/ap', { method: 'POST', body: body })
+    .then(function(r){ return r.json(); })
+    .then(function(d){ document.getElementById('status').textContent = d.message; setTimeout(refreshStatus, 1500); });
+}
+refreshStatus();
+scanNetworks();
+setInterval(refreshStatus, 6000);
+</script>
+</body>
+</html>
+)=====";
 
 String encTypeToText(uint8_t enc) {
   switch (enc) {
@@ -40,254 +232,8 @@ String escapeJson(const String& s) {
   return out;
 }
 
-String buildPage() {
-  return R"LUX(
-<!DOCTYPE html>
-<html lang="bn">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>LuxRelay D1 Mini — AP + STA Controller</title>
-<style>
-  :root {
-    --bg: #07060a;
-    --bg-glow: radial-gradient(circle at 15% 10%, rgba(212, 175, 55, 0.16), transparent 45%),
-               radial-gradient(circle at 85% 0%, rgba(255, 226, 150, 0.09), transparent 40%);
-    --card: rgba(20, 17, 26, 0.86);
-    --card-2: rgba(31, 26, 40, 0.9);
-    --text: #f7f2e7;
-    --muted: #b9ad94;
-    --gold: #e6c36a;
-    --gold-strong: #cfa13a;
-    --ok: #4ade80;
-    --warn: #fbbf24;
-    --border: rgba(230, 195, 106, 0.24);
-  }
-  * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-  body {
-    margin: 0;
-    min-height: 100vh;
-    background: var(--bg);
-    background-image: var(--bg-glow);
-    color: var(--text);
-    padding: 16px;
-  }
-  .wrap { max-width: 900px; margin: 0 auto; }
-  .hero {
-    display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
-    background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 18px;
-    box-shadow: 0 18px 45px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,235,185,0.18);
-  }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .badge-ico {
-    width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center;
-    background: linear-gradient(135deg, rgba(230,195,106,0.22), rgba(230,195,106,0.05));
-    border: 1px solid var(--border); color: var(--gold);
-  }
-  h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.4px; color: var(--gold); }
-  .sub { color: var(--muted); font-size: 0.84rem; margin-top: 3px; }
-  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  button {
-    display: inline-flex; align-items: center; gap: 7px;
-    border: 0; border-radius: 11px; padding: 10px 14px; font-weight: 700; cursor: pointer;
-    background: linear-gradient(135deg, #f0d283, var(--gold-strong)); color: #161106;
-  }
-  button.ghost {
-    background: var(--card-2); color: var(--gold); border: 1px solid var(--border);
-  }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin: 16px 0; }
-  .stat {
-    background: var(--card); border: 1px solid var(--border); border-radius: 15px; padding: 14px;
-  }
-  .stat-h { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.6px; }
-  .stat-v { font-size: 1.15rem; font-weight: 700; margin-top: 6px; word-break: break-word; }
-  .ok { color: var(--ok); }
-  .warn { color: var(--warn); }
-  .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; margin-bottom: 16px; }
-  .panel {
-    background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 16px;
-  }
-  .panel-title {
-    display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 1rem; color: var(--gold);
-  }
-  label { display: block; font-size: 0.8rem; color: var(--muted); margin: 9px 0 5px; }
-  input {
-    width: 100%; padding: 10px 12px; border-radius: 10px;
-    border: 1px solid var(--border); background: var(--card-2); color: var(--text); outline: none;
-  }
-  input:focus { border-color: var(--gold); }
-  .note { margin-top: 10px; font-size: 0.78rem; color: var(--muted); line-height: 1.45; }
-  .table-wrap {
-    background: var(--card); border: 1px solid var(--border); border-radius: 16px; overflow-x: auto;
-  }
-  table { width: 100%; border-collapse: collapse; min-width: 540px; }
-  th, td { padding: 11px 13px; border-bottom: 1px solid rgba(255,255,255,0.06); text-align: left; font-size: 0.88rem; }
-  th { color: var(--gold); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.6px; }
-  .pill { padding: 3px 8px; border-radius: 999px; font-size: 0.75rem; background: rgba(230,195,106,0.14); color: var(--gold); }
-  .toast {
-    margin-top: 12px; padding: 10px 14px; border-radius: 12px;
-    background: rgba(230,195,106,0.12); border: 1px solid var(--border); color: var(--text); font-size: 0.86rem;
-  }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="hero">
-    <div class="brand">
-      <div class="badge-ico">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19" r="1.5"/>
-        </svg>
-      </div>
-      <div>
-        <h1>LuxRelay D1 Mini</h1>
-        <div class="sub">AP + STA Relay Controller • 192.168.4.1</div>
-      </div>
-    </div>
-    <div class="actions">
-      <button onclick="scanNetworks()">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-        Scan Wi-Fi
-      </button>
-      <button class="ghost" onclick="refreshStatus()">Status</button>
-    </div>
-  </div>
-
-  <div class="stats">
-    <div class="stat">
-      <div class="stat-h">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-        Upstream (STA)
-      </div>
-      <div class="stat-v" id="staState">Checking...</div>
-    </div>
-    <div class="stat">
-      <div class="stat-h">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
-        Local AP
-      </div>
-      <div class="stat-v" id="apState">-</div>
-    </div>
-    <div class="stat">
-      <div class="stat-h">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3"/></svg>
-        Free Heap
-      </div>
-      <div class="stat-v" id="heapState">-</div>
-    </div>
-  </div>
-
-  <div class="toast" id="statusBar">Initializing...</div>
-
-  <div class="panels">
-    <form class="panel" onsubmit="connectUpstream(event)">
-      <h2 class="panel-title">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-        Connect to Upstream Wi-Fi (STA)
-      </h2>
-      <label>Target SSID</label>
-      <input id="staSsid" placeholder="Home_WiFi_SSID" required>
-      <label>Password</label>
-      <input id="staPass" type="password" placeholder="Wi-Fi Password">
-      <div style="margin-top:12px;">
-        <button type="submit">Connect Relay</button>
-      </div>
-      <div class="note">নোট: ESP8266-এ পূর্ণাঙ্গ রাউটার NAT সব বিল্ডে সক্রিয় থাকে না; এটি মূলত STA কানেকশন ও AP কন্ট্রোলের জন্য।</div>
-    </form>
-
-    <form class="panel" onsubmit="updateAp(event)">
-      <h2 class="panel-title">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M4.93 4.93l2.83 2.83M19.07 4.93l-2.83 2.83"/><circle cx="12" cy="14" r="5"/></svg>
-        Customize Access Point (AP)
-      </h2>
-      <label>AP SSID</label>
-      <input id="apSsid" placeholder="LuxRelay_D1Mini" required>
-      <label>AP Password (8+ chars, or blank for OPEN)</label>
-      <input id="apPass" type="password" placeholder="12345678">
-      <div style="margin-top:12px;">
-        <button type="submit" class="ghost">Apply AP Settings</button>
-      </div>
-    </form>
-  </div>
-
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr><th>SSID</th><th>Ch</th><th>Security</th><th>RSSI</th><th>Action</th></tr>
-      </thead>
-      <tbody id="scanRows"><tr><td colspan="5">Tap "Scan Wi-Fi" to list networks</td></tr></tbody>
-    </table>
-  </div>
-</div>
-
-<script>
-function esc(s){
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-function pickSsid(ssid){
-  document.getElementById('staSsid').value = ssid;
-  document.getElementById('staPass').focus();
-}
-async function refreshStatus(){
-  const r = await fetch('/api/status');
-  const d = await r.json();
-  const staEl = document.getElementById('staState');
-  staEl.textContent = d.sta_connected ? `${d.sta_ssid} (${d.sta_ip})` : 'Disconnected';
-  staEl.className = 'stat-v ' + (d.sta_connected ? 'ok' : 'warn');
-  document.getElementById('apState').textContent = `${d.ap_ssid} (${d.ap_ip})`;
-  document.getElementById('heapState').textContent = (d.heap / 1024).toFixed(1) + ' KB';
-  document.getElementById('statusBar').textContent = d.message;
-  if (!document.getElementById('apSsid').value) document.getElementById('apSsid').value = d.ap_ssid;
-}
-async function scanNetworks(){
-  const tb = document.getElementById('scanRows');
-  tb.innerHTML = '<tr><td colspan="5">Scanning channels...</td></tr>';
-  const r = await fetch('/api/scan');
-  const d = await r.json();
-  d.networks.sort((a,b) => b.rssi - a.rssi);
-  tb.innerHTML = d.networks.map(n => `
-    <tr>
-      <td>${esc(n.ssid || '[Hidden]')}</td>
-      <td>${n.channel}</td>
-      <td><span class="pill">${esc(n.enc)}</span></td>
-      <td>${n.rssi} dBm</td>
-      <td><button type="button" class="ghost" onclick="pickSsid('${esc(n.ssid)}')">Use</button></td>
-    </tr>
-  `).join('') || '<tr><td colspan="5">No networks found</td></tr>';
-}
-async function connectUpstream(e){
-  e.preventDefault();
-  const body = new URLSearchParams({
-    ssid: document.getElementById('staSsid').value,
-    pass: document.getElementById('staPass').value
-  });
-  const r = await fetch('/api/sta', { method:'POST', body });
-  const d = await r.json();
-  document.getElementById('statusBar').textContent = d.message;
-  setTimeout(refreshStatus, 2500);
-}
-async function updateAp(e){
-  e.preventDefault();
-  const body = new URLSearchParams({
-    ssid: document.getElementById('apSsid').value,
-    pass: document.getElementById('apPass').value
-  });
-  const r = await fetch('/api/ap', { method:'POST', body });
-  const d = await r.json();
-  document.getElementById('statusBar').textContent = d.message;
-  setTimeout(refreshStatus, 1500);
-}
-refreshStatus();
-scanNetworks();
-setInterval(refreshStatus, 6000);
-</script>
-</body>
-</html>
-)LUX";
-}
-
 void handleRoot() {
-  server.send(200, "text/html", buildPage());
+  server.send_P(200, "text/html", PAGE_HTML);
 }
 
 void handleStatus() {
