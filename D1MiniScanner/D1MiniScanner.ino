@@ -67,9 +67,6 @@ unsigned long lastReconnectAttempt = 0;
 uint8_t blockedMACs[MAX_BLOCKED][6];
 uint8_t blockedCount = 0;
 
-volatile bool pendingDeauth = false;
-uint8_t pendingMAC[6] = {0};
-WiFiEventHandler apConnectHandler;
 
 // ---------------- Utility ----------------
 String macString(const uint8_t *m) {
@@ -258,10 +255,11 @@ bool blockDevice(const uint8_t *mac) {
   memcpy(blockedMACs[blockedCount],mac,6);
   blockedCount++;
   saveSettings();
-  uint8_t copy[6]; memcpy(copy,mac,6);
-  bool deauthOK=wifi_softap_deauth(copy);
-  Serial.printf("Block %s; deauth=%s\n",macString(mac).c_str(),deauthOK?"ok":"requested");
-  return true; // persistent deny-list is saved even if client was already gone
+  // ESP8266 Arduino Core 3.1.2 does not expose a supported per-station
+  // SoftAP deauthentication / MAC-ACL API. Keep the persistent list without
+  // calling an unavailable SDK symbol (which breaks BIN compilation).
+  Serial.printf("MAC added to administrative blocklist: %s\n",macString(mac).c_str());
+  return true;
 }
 
 bool unblockDevice(const uint8_t *mac) {
@@ -271,14 +269,6 @@ bool unblockDevice(const uint8_t *mac) {
   for(uint8_t i=found;i<blockedCount-1;i++) memcpy(blockedMACs[i],blockedMACs[i+1],6);
   blockedCount--; memset(blockedMACs[blockedCount],0,6);
   saveSettings(); return true;
-}
-
-void onAPStationConnected(const WiFiEventSoftAPModeStationConnected &event) {
-  // Keep callback short. Deauthentication is performed from loop().
-  if(isBlocked(event.mac)) {
-    memcpy(pendingMAC,event.mac,6);
-    pendingDeauth=true;
-  }
 }
 
 // ---------------- Dashboard ----------------
@@ -295,7 +285,7 @@ const char HTML[] PROGMEM = R"HTML(
 <section class="page" id="devices"><h2 class="heading">Connected Devices</h2><div class="card"><h3 class="section">Live AP Client List</h3><p class="small">Client IP and MAC are read from the ESP8266 SoftAP station table.</p><div class="tablewrap"><table><thead><tr><th>#</th><th>MAC ADDRESS</th><th>IP ADDRESS</th><th>SECURITY</th><th>ACTION</th></tr></thead><tbody id="deviceRows"><tr><td colspan="5">Loading…</td></tr></tbody></table></div></div></section>
 <section class="page" id="wireless"><h2 class="heading">Wireless Settings</h2><div class="card"><h3 class="section">Repeater Access Point</h3><label>Extended Wi-Fi Name</label><input id="apSSID" maxlength="32"><label>New Wi-Fi Password (8+ characters; leave blank to keep current)</label><input id="apPassword" type="password" maxlength="63" placeholder="Leave blank to keep current password"><div class="actions"><button onclick="saveAP()">Save & Restart AP</button></div><p id="apMessage" class="status" style="margin-top:14px">Current access point settings</p></div></section>
 <section class="page" id="scanner"><h2 class="heading">Wi-Fi Analyzer</h2><div class="card"><button onclick="scanWiFi()">Scan Nearby Networks</button><p class="small">Scanning briefly interrupts Wi-Fi airtime; the AP remains configured.</p><div class="tablewrap" style="margin-top:14px"><table><thead><tr><th>SSID</th><th>CHANNEL</th><th>SECURITY</th><th>SIGNAL</th><th>ACTION</th></tr></thead><tbody id="scanRows"><tr><td colspan="5">Press scan to discover networks</td></tr></tbody></table></div></div></section>
-<section class="page" id="security"><h2 class="heading">Security Center</h2><div class="card"><h3 class="section">Persistent MAC Blocklist</h3><p class="small">Blocked MAC addresses are saved in EEPROM and rejected when they attempt to join the AP. Maximum entries: 8.</p><div class="tablewrap"><table><thead><tr><th>#</th><th>BLOCKED MAC</th><th>ACTION</th></tr></thead><tbody id="blockedRows"><tr><td colspan="3">Loading…</td></tr></tbody></table></div></div><div class="card"><h3 class="section">Administrator Password</h3><label>New password (8–32 characters)</label><input id="adminNewPassword" type="password" maxlength="32"><button style="margin-top:14px" onclick="changeAdmin()">Update Password</button></div></section>
+<section class="page" id="security"><h2 class="heading">Security Center</h2><div class="card"><h3 class="section">Persistent MAC Blocklist</h3><p class="small">MAC entries are saved persistently in EEPROM (maximum 8). ESP8266 Arduino Core 3.1.2 does not provide a supported per-device AP kick / MAC access-control API, so this list is administrative and does not forcibly disconnect or prevent Wi-Fi association.</p><div class="tablewrap"><table><thead><tr><th>#</th><th>BLOCKED MAC</th><th>ACTION</th></tr></thead><tbody id="blockedRows"><tr><td colspan="3">Loading…</td></tr></tbody></table></div></div><div class="card"><h3 class="section">Administrator Password</h3><label>New password (8–32 characters)</label><input id="adminNewPassword" type="password" maxlength="32"><button style="margin-top:14px" onclick="changeAdmin()">Update Password</button></div></section>
 <section class="page" id="system"><h2 class="heading">System Information</h2><div class="card"><div class="info"><span>Board</span><b>ESP8266 D1 Mini</b></div><div class="info"><span>Firmware</span><b>CyberRelay V3.1</b></div><div class="info"><span>AP IP</span><b id="systemIP">—</b></div><div class="info"><span>AP MAC</span><b id="apMAC">—</b></div><div class="info"><span>STA MAC</span><b id="staMAC">—</b></div><div class="info"><span>Flash Size</span><b id="flashSize">—</b></div><div class="info"><span>Free Heap</span><b id="systemHeap">—</b></div><div class="info"><span>Uptime</span><b id="uptime">—</b></div><div class="info"><span>NAPT table</span><b>1000 entries / 10 port maps</b></div><div class="info"><span>Maximum AP clients</span><b>4</b></div></div></section>
 </main></div></div>
 <script>
@@ -430,7 +420,7 @@ void handleBlock() {
   if(isBlocked(mac)){sendJSON(200,"{\"message\":\"Device is already blocked\"}");return;}
   if(blockedCount>=MAX_BLOCKED){sendJSON(400,"{\"message\":\"Blocklist full (8 entries)\"}");return;}
   blockDevice(mac);
-  sendJSON(200,"{\"message\":\"MAC saved to persistent blocklist; deauthentication requested\"}");
+  sendJSON(200,"{\"message\":\"MAC saved to persistent administrative blocklist. This Core cannot forcibly disconnect or deny Wi-Fi association per MAC.\"}");
 }
 
 void handleUnblock() {
@@ -477,8 +467,6 @@ void setup() {
   WiFi.mode(WIFI_AP_STA);
   startAP();
 
-  apConnectHandler=WiFi.onSoftAPModeStationConnected(onAPStationConnected);
-
   server.on("/",HTTP_GET,handleRoot);
   server.on("/api/login",HTTP_POST,handleLogin);
   server.on("/api/status",HTTP_GET,handleStatus);
@@ -497,15 +485,6 @@ void setup() {
 
 void loop() {
   server.handleClient();
-
-  if(pendingDeauth) {
-    uint8_t mac[6];
-    noInterrupts(); memcpy(mac,pendingMAC,6); pendingDeauth=false; interrupts();
-    if(isBlocked(mac)) {
-      wifi_softap_deauth(mac);
-      Serial.print(F("Rejected blocked client: ")); Serial.println(macString(mac));
-    }
-  }
 
   wl_status_t s=WiFi.status();
   if(s==WL_CONNECTED) {
