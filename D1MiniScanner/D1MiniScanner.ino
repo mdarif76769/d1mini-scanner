@@ -14,7 +14,6 @@ extern "C" {
 
 const char* AP_DEFAULT_SSID = "LuxRelay_D1Mini";
 const char* AP_DEFAULT_PASS = "12345678";
-const char* ADMIN_USER = "admin";
 const byte DNS_PORT = 53;
 
 IPAddress apIP(192, 168, 4, 1);
@@ -71,60 +70,85 @@ const char PAGE_HTML[] PROGMEM = R"=====(
 </head>
 <body>
 <div class="wrap">
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-      <div><h1>LuxRelay D1 Mini</h1><div class="muted">Protected Admin • AP + STA Relay • 192.168.4.1</div></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button onclick="scanNet()">Scan Wi-Fi</button>
-        <button class="ghost" onclick="refresh()">Refresh</button>
-      </div>
-    </div>
-    <div class="kpis">
-      <div class="kpi"><div class="muted">UPSTREAM</div><div class="kpi-v" id="kSta">-</div></div>
-      <div class="kpi"><div class="muted">NAPT</div><div class="kpi-v" id="kNapt">-</div></div>
-      <div class="kpi"><div class="muted">CLIENTS</div><div class="kpi-v" id="kCli">0</div></div>
-      <div class="kpi"><div class="muted">FREE HEAP</div><div class="kpi-v" id="kHeap">-</div></div>
-    </div>
-    <div class="box" id="status">Loading...</div>
+  <div id="lockCard" class="card">
+    <h1>Admin Panel Lock</h1>
+    <div class="muted">ডিফল্ট পাসওয়ার্ড: admin123</div>
+    <label>Admin Password</label>
+    <input id="loginPass" type="password" placeholder="Enter admin password">
+    <div style="margin-top:10px"><button onclick="login()">Unlock Panel</button></div>
+    <div class="box" id="lockMsg">Locked</div>
   </div>
 
-  <div class="grid">
+  <div id="app" class="hide">
     <div class="card">
-      <h3>Upstream Relay (STA)</h3>
-      <div id="staConnectBox">
-        <label>Target SSID</label><input id="staSsid" placeholder="Router SSID">
-        <label>Password</label><input id="staPass" type="password" placeholder="Wi-Fi Password">
-        <div style="margin-top:10px"><button onclick="connectSta()">Connect & Relay</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div><h1>LuxRelay D1 Mini</h1><div class="muted">AP + STA Relay • 192.168.4.1</div></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button onclick="scanNet()">Scan Wi-Fi</button>
+          <button class="ghost" onclick="refresh()">Refresh</button>
+          <button class="ghost" onclick="lockPanel()">Lock</button>
+        </div>
       </div>
-      <div id="staConnectedBox" class="hide">
-        <div class="box" id="staInfo">Connected</div>
-        <div style="margin-top:10px"><button class="danger" onclick="disconnectSta()">Disconnect Relay</button></div>
+      <div class="kpis">
+        <div class="kpi"><div class="muted">UPSTREAM</div><div class="kpi-v" id="kSta">-</div></div>
+        <div class="kpi"><div class="muted">NAPT</div><div class="kpi-v" id="kNapt">-</div></div>
+        <div class="kpi"><div class="muted">CLIENTS</div><div class="kpi-v" id="kCli">0</div></div>
+        <div class="kpi"><div class="muted">FREE HEAP</div><div class="kpi-v" id="kHeap">-</div></div>
+      </div>
+      <div class="box" id="status">Loading...</div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h3>Upstream Relay (STA)</h3>
+        <div id="staConnectBox">
+          <label>Target SSID</label><input id="staSsid" placeholder="Router SSID">
+          <label>Password</label><input id="staPass" type="password" placeholder="Wi-Fi Password">
+          <div style="margin-top:10px"><button onclick="connectSta()">Connect & Relay</button></div>
+        </div>
+        <div id="staConnectedBox" class="hide">
+          <div class="box" id="staInfo">Connected</div>
+          <div style="margin-top:10px"><button class="danger" onclick="disconnectSta()">Disconnect Relay</button></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Customize AP & Admin Password</h3>
+        <label>AP SSID</label><input id="apSsid">
+        <label>AP Password (8+ chars or blank)</label><input id="apPass" type="password">
+        <div style="margin-top:8px"><button class="ghost" onclick="saveAp()">Save AP</button></div>
+        <label>New Admin Password (4+ chars)</label><input id="newAdminPass" type="password" placeholder="New admin password">
+        <div style="margin-top:8px"><button class="ghost" onclick="changeAdmin()">Change Admin Pass</button></div>
       </div>
     </div>
 
     <div class="card">
-      <h3>Customize AP & Admin Password</h3>
-      <label>AP SSID</label><input id="apSsid">
-      <label>AP Password (8+ chars or blank)</label><input id="apPass" type="password">
-      <div style="margin-top:8px"><button class="ghost" onclick="saveAp()">Save AP</button></div>
-      <label>New Admin Password (4+ chars)</label><input id="newAdminPass" type="password" placeholder="New admin password">
-      <div style="margin-top:8px"><button class="ghost" onclick="changeAdmin()">Change Admin Pass</button></div>
+      <h3>Connected Clients (AP)</h3>
+      <div class="tw"><table><thead><tr><th>#</th><th>MAC</th><th>Watch</th></tr></thead><tbody id="cRows"></tbody></table></div>
     </div>
-  </div>
 
-  <div class="card">
-    <h3>Connected Clients (AP)</h3>
-    <div class="tw"><table><thead><tr><th>#</th><th>MAC</th><th>Watch</th></tr></thead><tbody id="cRows"></tbody></table></div>
-  </div>
-
-  <div class="card">
-    <h3>Network Analyzer</h3>
-    <div class="tw"><table><thead><tr><th>SSID</th><th>Ch</th><th>Sec</th><th>RSSI</th><th>Bar</th><th>Use</th></tr></thead><tbody id="nRows"></tbody></table></div>
+    <div class="card">
+      <h3>Network Analyzer</h3>
+      <div class="tw"><table><thead><tr><th>SSID</th><th>Ch</th><th>Sec</th><th>RSSI</th><th>Bar</th><th>Use</th></tr></thead><tbody id="nRows"></tbody></table></div>
+    </div>
   </div>
 </div>
 <script>
+var unlocked = sessionStorage.getItem('lux_ok') === '1';
 var watch = {};
 function esc(s){ return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function showApp(ok){
+  document.getElementById('lockCard').classList.toggle('hide', ok);
+  document.getElementById('app').classList.toggle('hide', !ok);
+}
+function login(){
+  var body = new URLSearchParams({pass: document.getElementById('loginPass').value});
+  fetch('/api/login',{method:'POST',body}).then(r=>r.json()).then(d=>{
+    if(d.ok){ unlocked=true; sessionStorage.setItem('lux_ok','1'); showApp(true); refresh(); scanNet(); }
+    else document.getElementById('lockMsg').textContent = d.message;
+  });
+}
+function lockPanel(){ unlocked=false; sessionStorage.removeItem('lux_ok'); showApp(false); }
 function pick(e){ document.getElementById('staSsid').value = decodeURIComponent(e); }
 function refresh(){
   fetch('/api/status').then(r=>r.json()).then(d=>{
@@ -143,24 +167,25 @@ function refresh(){
       h+='<tr><td>'+(i+1)+'</td><td>'+esc(m)+'</td><td><button class="ghost" onclick="watch[\''+esc(m)+'\']=!watch[\''+esc(m)+'\'];refresh()">'+(watch[m]?'Flagged':'Normal')+'</button></td></tr>';
     }
     document.getElementById('cRows').innerHTML = h;
-  });
+  }).catch(()=>{});
 }
 function scanNet(){
+  document.getElementById('nRows').innerHTML = '<tr><td colspan="6">Scanning...</td></tr>';
   fetch('/api/scan').then(r=>r.json()).then(d=>{
     d.networks.sort((a,b)=>b.rssi-a.rssi);
     var h = d.networks.map(n=>{
       var p=Math.max(5,Math.min(100,Math.round((n.rssi+95)*2)));
       return '<tr><td>'+esc(n.ssid||'[Hidden]')+'</td><td>'+n.channel+'</td><td>'+esc(n.enc)+'</td><td>'+n.rssi+' dBm</td><td style="min-width:90px"><div class="bar-bg"><div class="bar-fill" style="width:'+p+'%"></div></div></td><td><button class="ghost" onclick="pick(\''+encodeURIComponent(n.ssid||'')+'\')">Use</button></td></tr>';
     }).join('');
-    document.getElementById('nRows').innerHTML = h || '<tr><td colspan="6">None</td></tr>';
-  });
+    document.getElementById('nRows').innerHTML = h || '<tr><td colspan="6">No networks found</td></tr>';
+  }).catch(()=>{ document.getElementById('nRows').innerHTML = '<tr><td colspan="6">Scan failed</td></tr>'; });
 }
 function connectSta(){
   var body=new URLSearchParams({ssid:staSsid.value,pass:staPass.value});
   fetch('/api/sta',{method:'POST',body}).then(r=>r.json()).then(d=>{status.textContent=d.message;setTimeout(refresh,2500);});
 }
 function disconnectSta(){
-  fetch('/api/sta/disconnect',{method:'POST'}).then(r=>r.json()).then(d=>{status.textContent=d.message;setTimeout(refresh,1200);});
+  fetch('/api/sta/disconnect',{method:'POST'}).then(r=>r.json()).then(d=>{status.textContent=d.message;setTimeout(refresh,1500);});
 }
 function saveAp(){
   var body=new URLSearchParams({ssid:apSsid.value,pass:apPass.value});
@@ -170,8 +195,8 @@ function changeAdmin(){
   var body=new URLSearchParams({pass:newAdminPass.value});
   fetch('/api/admin/pass',{method:'POST',body}).then(r=>r.json()).then(d=>{status.textContent=d.message;newAdminPass.value='';});
 }
-refresh(); scanNet();
-setInterval(refresh, 7000);
+if(unlocked){ showApp(true); refresh(); scanNet(); } else { showApp(false); }
+setInterval(()=>{ if(unlocked) refresh(); }, 8000);
 </script>
 </body>
 </html>
@@ -221,14 +246,6 @@ void saveAdminPass(const String& p) {
   EEPROM.commit();
 }
 
-bool ensureAuth() {
-  if (!server.authenticate(ADMIN_USER, adminPass.c_str())) {
-    server.requestAuthentication();
-    return false;
-  }
-  return true;
-}
-
 void enableNatRelay() {
   if (WiFi.status() != WL_CONNECTED || naptEnabled) return;
   if (!naptInitDone) {
@@ -246,13 +263,17 @@ void disableNatRelay() {
   if (!dnsActive) { dnsServer.start(DNS_PORT, "*", apIP); dnsActive = true; }
 }
 
-void handleRoot() {
-  if (!ensureAuth()) return;
-  server.send_P(200, "text/html", PAGE_HTML);
+void handleRoot() { server.send_P(200, "text/html", PAGE_HTML); }
+
+void handleLogin() {
+  if (server.arg("pass") == adminPass) {
+    server.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    server.send(200, "application/json", "{\"ok\":false,\"message\":\"Wrong admin password\"}");
+  }
 }
 
 void handleStatus() {
-  if (!ensureAuth()) return;
   bool connected = (WiFi.status() == WL_CONNECTED);
   struct station_info* info = wifi_softap_get_station_info();
   String clientsJson = "[";
@@ -277,7 +298,6 @@ void handleStatus() {
 }
 
 void handleScan() {
-  if (!ensureAuth()) return;
   int n = WiFi.scanNetworks(false, true);
   String json = "{\"networks\":[";
   for (int i = 0; i < n; ++i) {
@@ -291,7 +311,6 @@ void handleScan() {
 }
 
 void handleStaConnect() {
-  if (!ensureAuth()) return;
   targetStaSSID = server.arg("ssid");
   targetStaPass = server.arg("pass");
   disableNatRelay();
@@ -304,7 +323,6 @@ void handleStaConnect() {
 }
 
 void handleStaDisconnect() {
-  if (!ensureAuth()) return;
   staConnectPending = false;
   targetStaSSID = "";
   disableNatRelay();
@@ -315,7 +333,6 @@ void handleStaDisconnect() {
 }
 
 void handleApUpdate() {
-  if (!ensureAuth()) return;
   String s = server.arg("ssid"); s.trim();
   String p = server.arg("pass");
   if (s.length() < 1) { server.send(400, "application/json", "{\"message\":\"SSID required\"}"); return; }
@@ -329,7 +346,6 @@ void handleApUpdate() {
 }
 
 void handleAdminPass() {
-  if (!ensureAuth()) return;
   String p = server.arg("pass");
   if (p.length() < 4) { server.send(400, "application/json", "{\"message\":\"Min 4 chars\"}"); return; }
   adminPass = p;
@@ -348,6 +364,7 @@ void setup() {
   dnsActive = true;
 
   server.on("/", handleRoot);
+  server.on("/api/login", HTTP_POST, handleLogin);
   server.on("/api/status", handleStatus);
   server.on("/api/scan", handleScan);
   server.on("/api/sta", HTTP_POST, handleStaConnect);
