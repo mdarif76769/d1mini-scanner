@@ -1,15 +1,16 @@
 
 /*
-  =====================================================
-       CYBERRELAY D1 MINI - NAT WIFI REPEATER
-  =====================================================
-  Hardware : ESP8266 D1 Mini
-  Mode     : AP + STA + NAPT
-  Web UI   : Admin Dashboard
-  DHCP     : Built-in SoftAP DHCP
-  DNS      : Upstream DNS forwarding through NAT
-  Storage  : EEPROM
-  =====================================================
+ ==========================================================
+ CYBERRELAY D1 MINI - ROUTER FIRMWARE V3.0
+ ==========================================================
+ Board       : ESP8266 D1 Mini
+ Core        : ESP8266 Arduino Core 3.1.2
+ Network     : AP + STA + NAPT
+ Dashboard   : Router Management UI
+ Device List : MAC + DHCP IP
+ Security    : Persistent MAC Blocklist
+ Storage     : EEPROM
+ ==========================================================
 */
 
 #include <ESP8266WiFi.h>
@@ -18,373 +19,502 @@
 #include <lwip/napt.h>
 
 extern "C" {
-  #include "user_interface.h"
+  #include <user_interface.h>
+  bool wifi_softap_deauth(uint8_t *mac);
 }
 
+// ---------------- BUILD REQUIREMENTS ----------------
+
 #if !LWIP_FEATURES || LWIP_IPV6
-#error "NAPT requires LWIP_FEATURES enabled and IPv6 disabled."
+#error "Enable LWIP_FEATURES and disable IPv6."
 #endif
 
 // ---------------- CONFIGURATION ----------------
 
-#define NAPT 1000
-#define NAPT_PORT 10
+#define NAPT_ENTRIES 1000
+#define NAPT_PORTS 10
 
 #define EEPROM_SIZE 256
 #define MAGIC_BYTE 0xA5
 
+#define MAX_BLOCKED 8
+#define MAX_CLIENTS 4
+
+#define CONNECT_TIMEOUT 25000UL
 #define SESSION_TIMEOUT 1800000UL
-#define CONNECT_TIMEOUT 20000UL
 
-const char* DEFAULT_AP_SSID = "CyberRelay_D1Mini";
-const char* DEFAULT_AP_PASS = "12345678";
-const char* DEFAULT_ADMIN_PASS = "admin123";
+#define ADMIN_OFFSET 2
+#define SSID_OFFSET 35
+#define PASS_OFFSET 68
+#define BLOCK_COUNT_OFFSET 132
+#define BLOCK_LIST_OFFSET 133
 
-IPAddress apIP(192, 168, 77, 1);
-IPAddress gateway(192, 168, 77, 1);
-IPAddress subnet(255, 255, 255, 0);
+const char* DEFAULT_SSID = "CyberRelay_D1Mini";
+const char* DEFAULT_PASS = "12345678";
+const char* DEFAULT_ADMIN = "admin123";
+
+IPAddress AP_IP(192,168,77,1);
+IPAddress AP_GATEWAY(192,168,77,1);
+IPAddress AP_MASK(255,255,255,0);
 
 ESP8266WebServer server(80);
 
-// ---------------- GLOBAL VARIABLES ----------------
+// ---------------- GLOBAL STATE ----------------
 
-String currentApSSID;
-String currentApPass;
-String adminPass;
+String apSSID;
+String apPassword;
+String adminPassword;
 
-String targetStaSSID;
-String statusMsg = "Ready in AP + STA Relay Mode";
-String connState = "idle";
-String activeToken = "";
+String upstreamSSID = "";
+String statusMessage = "Router Ready";
+String connectionState = "idle";
 
-bool staConnectPending = false;
-bool naptInitDone = false;
-bool naptEnabled = false;
-bool apStarted = false;
+String sessionToken = "";
 
-unsigned long lastConnectTry = 0;
-unsigned long lastSessionActivity = 0;
+bool apReady = false;
+bool naptInitialized = false;
+bool naptActive = false;
+bool connectPending = false;
 
-// =====================================================
-// EEPROM STORAGE
-// =====================================================
+unsigned long connectStarted = 0;
+unsigned long lastActivity = 0;
+unsigned long bootTime = 0;
 
-void loadSettings() {
+uint8_t blockedMACs[MAX_BLOCKED][6];
+uint8_t blockedCount = 0;
 
-  EEPROM.begin(EEPROM_SIZE);
+bool pendingDeauth = false;
+uint8_t pendingMAC[6];
 
-  if (EEPROM.read(0) != MAGIC_BYTE) {
+WiFiEventHandler apConnectHandler;
 
-    currentApSSID = DEFAULT_AP_SSID;
-    currentApPass = DEFAULT_AP_PASS;
-    adminPass = DEFAULT_ADMIN_PASS;
-
-    return;
-  }
-
-  uint8_t adminLen = EEPROM.read(2);
-
-  if (adminLen >= 4 && adminLen <= 32) {
-
-    String p = "";
-
-    for (int i = 0; i < adminLen; i++) {
-      p += char(EEPROM.read(3 + i));
-    }
-
-    adminPass = p;
-
-  } else {
-    adminPass = DEFAULT_ADMIN_PASS;
-  }
-
-  uint8_t ssidLen = EEPROM.read(35);
-
-  if (ssidLen >= 1 && ssidLen <= 32) {
-
-    currentApSSID = "";
-
-    for (int i = 0; i < ssidLen; i++) {
-      currentApSSID += char(EEPROM.read(36 + i));
-    }
-
-  } else {
-    currentApSSID = DEFAULT_AP_SSID;
-  }
-
-  uint8_t passLen = EEPROM.read(68);
-
-  if (passLen <= 63) {
-
-    currentApPass = "";
-
-    for (int i = 0; i < passLen; i++) {
-      currentApPass += char(EEPROM.read(69 + i));
-    }
-
-  } else {
-    currentApPass = DEFAULT_AP_PASS;
-  }
-}
+// ==========================================================
+// EEPROM
+// ==========================================================
 
 void saveSettings() {
 
-  EEPROM.write(0, MAGIC_BYTE);
+  EEPROM.write(0,MAGIC_BYTE);
 
-  // Admin password
-  uint8_t aLen = min((int)adminPass.length(), 32);
+  uint8_t len = min((int)adminPassword.length(),32);
+  EEPROM.write(ADMIN_OFFSET,len);
 
-  EEPROM.write(2, aLen);
+  for(int i=0;i<len;i++)
+    EEPROM.write(ADMIN_OFFSET+1+i,adminPassword[i]);
 
-  for (int i = 0; i < aLen; i++) {
-    EEPROM.write(3 + i, adminPass[i]);
-  }
+  len = min((int)apSSID.length(),32);
+  EEPROM.write(SSID_OFFSET,len);
 
-  // AP SSID
-  uint8_t sLen = min((int)currentApSSID.length(), 32);
+  for(int i=0;i<len;i++)
+    EEPROM.write(SSID_OFFSET+1+i,apSSID[i]);
 
-  EEPROM.write(35, sLen);
+  len = min((int)apPassword.length(),63);
+  EEPROM.write(PASS_OFFSET,len);
 
-  for (int i = 0; i < sLen; i++) {
-    EEPROM.write(36 + i, currentApSSID[i]);
-  }
+  for(int i=0;i<len;i++)
+    EEPROM.write(PASS_OFFSET+1+i,apPassword[i]);
 
-  // AP password
-  uint8_t pLen = min((int)currentApPass.length(), 63);
+  EEPROM.write(BLOCK_COUNT_OFFSET,blockedCount);
 
-  EEPROM.write(68, pLen);
-
-  for (int i = 0; i < pLen; i++) {
-    EEPROM.write(69 + i, currentApPass[i]);
+  for(int i=0;i<MAX_BLOCKED;i++) {
+    for(int j=0;j<6;j++) {
+      EEPROM.write(
+        BLOCK_LIST_OFFSET+i*6+j,
+        blockedMACs[i][j]
+      );
+    }
   }
 
   EEPROM.commit();
 }
 
-// =====================================================
-// JSON HELPERS
-// =====================================================
+void loadSettings() {
 
-String escapeJson(const String& input) {
+  EEPROM.begin(EEPROM_SIZE);
+
+  if(EEPROM.read(0)!=MAGIC_BYTE) {
+
+    apSSID=DEFAULT_SSID;
+    apPassword=DEFAULT_PASS;
+    adminPassword=DEFAULT_ADMIN;
+
+    blockedCount=0;
+
+    saveSettings();
+    return;
+  }
+
+  uint8_t len=EEPROM.read(ADMIN_OFFSET);
+
+  if(len>=4 && len<=32) {
+    adminPassword="";
+    for(int i=0;i<len;i++)
+      adminPassword+=(char)EEPROM.read(ADMIN_OFFSET+1+i);
+  } else {
+    adminPassword=DEFAULT_ADMIN;
+  }
+
+  len=EEPROM.read(SSID_OFFSET);
+
+  if(len>=1 && len<=32) {
+    apSSID="";
+    for(int i=0;i<len;i++)
+      apSSID+=(char)EEPROM.read(SSID_OFFSET+1+i);
+  } else {
+    apSSID=DEFAULT_SSID;
+  }
+
+  len=EEPROM.read(PASS_OFFSET);
+
+  if(len<=63) {
+    apPassword="";
+    for(int i=0;i<len;i++)
+      apPassword+=(char)EEPROM.read(PASS_OFFSET+1+i);
+  } else {
+    apPassword=DEFAULT_PASS;
+  }
+
+  blockedCount=EEPROM.read(BLOCK_COUNT_OFFSET);
+
+  if(blockedCount>MAX_BLOCKED)
+    blockedCount=0;
+
+  for(int i=0;i<MAX_BLOCKED;i++) {
+    for(int j=0;j<6;j++) {
+      blockedMACs[i][j]=
+        EEPROM.read(BLOCK_LIST_OFFSET+i*6+j);
+    }
+  }
+}
+
+// ==========================================================
+// HELPERS
+// ==========================================================
+
+String jsonEscape(const String& s) {
 
   String out;
 
-  for (unsigned int i = 0; i < input.length(); i++) {
+  for(unsigned int i=0;i<s.length();i++) {
 
-    char c = input[i];
+    char c=s[i];
 
-    switch (c) {
-
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-
-      default:
-        if ((uint8_t)c >= 32) out += c;
-        break;
-    }
+    if(c=='"') out+="\\\"";
+    else if(c=='\\') out+="\\\\";
+    else if(c=='\n') out+="\\n";
+    else if(c=='\r') out+="\\r";
+    else if((uint8_t)c>=32) out+=c;
   }
 
   return out;
 }
 
-String macToString(const uint8_t* mac) {
+String macString(const uint8_t* m) {
 
-  char buf[18];
+  char b[18];
 
   snprintf(
-    buf,
-    sizeof(buf),
+    b,sizeof(b),
     "%02X:%02X:%02X:%02X:%02X:%02X",
-    mac[0], mac[1], mac[2],
-    mac[3], mac[4], mac[5]
+    m[0],m[1],m[2],m[3],m[4],m[5]
   );
 
-  return String(buf);
+  return String(b);
 }
 
-String encTypeToText(uint8_t enc) {
+bool parseMAC(String s,uint8_t* mac) {
 
-  switch (enc) {
+  s.toUpperCase();
 
+  unsigned int v[6];
+
+  if(sscanf(
+    s.c_str(),
+    "%2x:%2x:%2x:%2x:%2x:%2x",
+    &v[0],&v[1],&v[2],
+    &v[3],&v[4],&v[5]
+  )!=6) return false;
+
+  for(int i=0;i<6;i++)
+    mac[i]=(uint8_t)v[i];
+
+  return true;
+}
+
+bool sameMAC(const uint8_t* a,const uint8_t* b) {
+
+  return memcmp(a,b,6)==0;
+}
+
+bool isBlocked(const uint8_t* mac) {
+
+  for(int i=0;i<blockedCount;i++) {
+    if(sameMAC(mac,blockedMACs[i]))
+      return true;
+  }
+
+  return false;
+}
+
+String encryptionText(uint8_t enc) {
+
+  switch(enc) {
     case ENC_TYPE_NONE: return "OPEN";
     case ENC_TYPE_WEP: return "WEP";
-    case ENC_TYPE_TKIP: return "WPA/TKIP";
+    case ENC_TYPE_TKIP: return "WPA";
     case ENC_TYPE_CCMP: return "WPA2";
     case ENC_TYPE_AUTO: return "AUTO";
-
     default: return "UNKNOWN";
   }
 }
 
-// =====================================================
+// ==========================================================
 // AUTHENTICATION
-// =====================================================
+// ==========================================================
 
-bool checkToken() {
+bool authenticated() {
 
-  String t = server.arg("t");
+  String t=server.arg("t");
 
-  if (
-    activeToken.length() == 0 ||
-    t.length() == 0 ||
-    t != activeToken
-  ) {
+  if(sessionToken.length()==0 || t!=sessionToken)
+    return false;
+
+  if(millis()-lastActivity>SESSION_TIMEOUT) {
+    sessionToken="";
     return false;
   }
 
-  if (millis() - lastSessionActivity > SESSION_TIMEOUT) {
-
-    activeToken = "";
-    return false;
-  }
-
-  lastSessionActivity = millis();
+  lastActivity=millis();
 
   return true;
 }
 
-void sendUnauthorized() {
+void unauthorized() {
 
   server.send(
     401,
     "application/json",
-    "{\"ok\":false,\"message\":\"Unauthorized or session expired\"}"
+    "{\"ok\":false,\"message\":\"Login required\"}"
   );
 }
 
-// =====================================================
-// ACCESS POINT
-// =====================================================
+void noCache() {
 
-bool startAccessPoint() {
+  server.sendHeader("Cache-Control","no-store");
+  server.sendHeader("Pragma","no-cache");
+  server.sendHeader("X-Content-Type-Options","nosniff");
+}
 
-  WiFi.softAPConfig(apIP, gateway, subnet);
+// ==========================================================
+// DEVICE BLOCK MANAGEMENT
+// ==========================================================
 
-  bool result;
+bool blockDevice(const uint8_t* mac) {
 
-  if (currentApPass.length() >= 8) {
+  if(isBlocked(mac))
+    return true;
 
-    result = WiFi.softAP(
-      currentApSSID.c_str(),
-      currentApPass.c_str(),
-      1,
-      false,
-      4
-    );
+  if(blockedCount>=MAX_BLOCKED)
+    return false;
 
-  } else {
+  memcpy(
+    blockedMACs[blockedCount],
+    mac,
+    6
+  );
 
-    result = WiFi.softAP(
-      currentApSSID.c_str(),
-      nullptr,
-      1,
-      false,
-      4
-    );
-  }
+  blockedCount++;
 
-  apStarted = result;
+  saveSettings();
+
+  uint8_t copy[6];
+  memcpy(copy,mac,6);
+
+  bool result=wifi_softap_deauth(copy);
+
+  Serial.print("BLOCKED: ");
+  Serial.println(macString(mac));
 
   return result;
 }
 
-// =====================================================
-// DHCP DNS CONFIGURATION
-// =====================================================
+bool unblockDevice(const uint8_t* mac) {
 
-void updateClientDNS() {
+  int found=-1;
 
-  IPAddress dns = WiFi.dnsIP(0);
-
-  if (dns == IPAddress(0, 0, 0, 0)) {
-    dns = WiFi.dnsIP(1);
-  }
-
-  if (dns == IPAddress(0, 0, 0, 0)) {
-    dns = IPAddress(1, 1, 1, 1);
-  }
-
-  WiFi.softAPDhcpServer().setDns(dns);
-
-  Serial.print("Client DNS: ");
-  Serial.println(dns);
-}
-
-// =====================================================
-// NAPT ENGINE
-// =====================================================
-
-bool enableNatRelay() {
-
-  if (WiFi.status() != WL_CONNECTED) {
-    return false;
-  }
-
-  if (naptEnabled) {
-    return true;
-  }
-
-  updateClientDNS();
-
-  if (!naptInitDone) {
-
-    err_t result = ip_napt_init(NAPT, NAPT_PORT);
-
-    Serial.printf("NAPT INIT: %d\n", (int)result);
-
-    if (result != ERR_OK) {
-
-      statusMsg = "NAPT initialization failed";
-      connState = "failed";
-
-      return false;
+  for(int i=0;i<blockedCount;i++) {
+    if(sameMAC(mac,blockedMACs[i])) {
+      found=i;
+      break;
     }
-
-    naptInitDone = true;
   }
 
-  err_t result = ip_napt_enable_no(SOFTAP_IF, 1);
-
-  Serial.printf("NAPT ENABLE: %d\n", (int)result);
-
-  if (result != ERR_OK) {
-
-    statusMsg = "NAPT enable failed";
-    connState = "failed";
-
+  if(found<0)
     return false;
+
+  for(int i=found;i<blockedCount-1;i++) {
+    memcpy(
+      blockedMACs[i],
+      blockedMACs[i+1],
+      6
+    );
   }
 
-  naptEnabled = true;
+  blockedCount--;
 
-  connState = "success";
+  memset(blockedMACs[blockedCount],0,6);
 
-  statusMsg =
-    "Internet Relay Active via " + WiFi.SSID();
+  saveSettings();
 
-  Serial.println(statusMsg);
+  Serial.print("UNBLOCKED: ");
+  Serial.println(macString(mac));
 
   return true;
 }
 
-void disableNatRelay() {
+// ==========================================================
+// AP EVENT
+// ==========================================================
 
-  if (naptEnabled) {
+void onAPStationConnected(
+  const WiFiEventSoftAPModeStationConnected& event
+) {
 
-    ip_napt_enable_no(SOFTAP_IF, 0);
+  if(isBlocked(event.mac)) {
 
-    naptEnabled = false;
+    memcpy(pendingMAC,event.mac,6);
+
+    pendingDeauth=true;
   }
 }
 
-// =====================================================
-// HTML DASHBOARD
-// =====================================================
+// ==========================================================
+// ACCESS POINT
+// ==========================================================
 
-const char PAGE_HTML[] PROGMEM = R"=====(
+bool startAP() {
+
+  WiFi.softAPConfig(AP_IP,AP_GATEWAY,AP_MASK);
+
+  bool result;
+
+  if(apPassword.length()>=8) {
+
+    result=WiFi.softAP(
+      apSSID.c_str(),
+      apPassword.c_str(),
+      1,
+      false,
+      MAX_CLIENTS
+    );
+
+  } else {
+
+    result=WiFi.softAP(
+      apSSID.c_str(),
+      nullptr,
+      1,
+      false,
+      MAX_CLIENTS
+    );
+  }
+
+  apReady=result;
+
+  return result;
+}
+
+// ==========================================================
+// DNS + NAPT
+// ==========================================================
+
+void configureClientDNS() {
+
+  IPAddress dns=WiFi.dnsIP(0);
+
+  if(dns==IPAddress(0,0,0,0))
+    dns=WiFi.dnsIP(1);
+
+  if(dns==IPAddress(0,0,0,0)) {
+    dns=IPAddress(1,1,1,1);
+  }
+
+  WiFi.softAPDhcpServer().setDns(dns);
+
+  Serial.print("DHCP DNS: ");
+  Serial.println(dns);
+}
+
+bool enableNAPT() {
+
+  if(WiFi.status()!=WL_CONNECTED)
+    return false;
+
+  if(naptActive)
+    return true;
+
+  configureClientDNS();
+
+  if(!naptInitialized) {
+
+    err_t r=ip_napt_init(
+      NAPT_ENTRIES,
+      NAPT_PORTS
+    );
+
+    Serial.printf("NAPT INIT: %d\n",(int)r);
+
+    if(r!=ERR_OK) {
+
+      connectionState="failed";
+      statusMessage="NAPT initialization failed";
+
+      return false;
+    }
+
+    naptInitialized=true;
+  }
+
+  err_t r=ip_napt_enable_no(SOFTAP_IF,1);
+
+  Serial.printf("NAPT ENABLE: %d\n",(int)r);
+
+  if(r!=ERR_OK) {
+
+    connectionState="failed";
+    statusMessage="NAPT enable failed";
+
+    return false;
+  }
+
+  naptActive=true;
+
+  connectionState="success";
+
+  statusMessage=
+    "Internet Relay Active - "+WiFi.SSID();
+
+  Serial.println(statusMessage);
+
+  return true;
+}
+
+void disableNAPT() {
+
+  if(naptActive) {
+
+    ip_napt_enable_no(SOFTAP_IF,0);
+
+    naptActive=false;
+  }
+}
+
+// ==========================================================
+// DASHBOARD HTML
+// ==========================================================
+
+const char HTML[] PROGMEM=R"HTML(
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -392,221 +522,315 @@ const char PAGE_HTML[] PROGMEM = R"=====(
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 
-<title>CyberRelay D1 Mini</title>
+<title>CyberRelay Router</title>
 
 <style>
 
-:root{
---bg:#050911;
---card:rgba(13,22,38,.94);
---card2:#14223a;
---text:#eaf6ff;
---muted:#88a6c4;
---cyan:#00f0ff;
---border:rgba(0,240,255,.26);
---ok:#22c55e;
---err:#ef4444;
---warn:#f59e0b
+:root {
+--bg:#080d18;
+--panel:#111b2d;
+--panel2:#18263d;
+--cyan:#00e5ff;
+--blue:#168bff;
+--green:#22c55e;
+--red:#ef4444;
+--yellow:#f59e0b;
+--text:#e8f4ff;
+--muted:#91a7c2;
+--border:#253b56;
 }
 
 *{
 box-sizing:border-box;
-font-family:system-ui,sans-serif
+font-family:Arial, sans-serif;
 }
 
 body{
 margin:0;
-min-height:100vh;
-padding:12px;
+background:var(--bg);
 color:var(--text);
-background:
-radial-gradient(circle at 12% 8%,rgba(0,240,255,.16),transparent 42%),
-radial-gradient(circle at 88% 0%,rgba(56,189,248,.12),transparent 38%),
-var(--bg)
 }
 
-.wrap{
-max-width:940px;
-margin:auto
+button,input{
+font:inherit;
 }
 
-.card{
-background:var(--card);
-border:1px solid var(--border);
-border-radius:16px;
-padding:15px;
-margin-bottom:12px;
-box-shadow:0 12px 30px rgba(0,0,0,.35)
+button{
+cursor:pointer;
+border:0;
+border-radius:8px;
+padding:10px 14px;
+background:linear-gradient(120deg,var(--cyan),var(--blue));
+color:#00131d;
+font-weight:bold;
 }
 
-h1,h3{
-margin:0 0 8px;
-color:var(--cyan)
+button:disabled{
+opacity:.5;
 }
 
-.muted{
-color:var(--muted);
-font-size:.82rem
-}
-
-.grid{
-display:grid;
-grid-template-columns:repeat(auto-fit,minmax(260px,1fr));
-gap:12px
-}
-
-.kpis{
-display:grid;
-grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
-gap:10px;
-margin-top:12px
-}
-
-.kpi{
-background:var(--card2);
-border:1px solid var(--border);
-border-radius:12px;
-padding:11px
-}
-
-.kpi-v{
-font-size:1.05rem;
-font-weight:700;
+button.secondary{
+background:var(--panel2);
 color:var(--cyan);
-margin-top:4px;
-overflow-wrap:anywhere
+border:1px solid var(--border);
 }
 
-label{
-display:block;
-font-size:.78rem;
-color:var(--muted);
-margin:9px 0 4px
+button.danger{
+background:#641c29;
+color:#ffdce2;
+border:1px solid var(--red);
 }
 
 input{
 width:100%;
-padding:10px;
-border-radius:10px;
+padding:11px;
+border-radius:8px;
+background:#0a1424;
+color:white;
 border:1px solid var(--border);
-background:var(--card2);
-color:var(--text);
-outline:none
+outline:none;
 }
 
 input:focus{
-border-color:var(--cyan)
+border-color:var(--cyan);
 }
 
-button{
-background:linear-gradient(135deg,#00f0ff,#0284c7);
-color:#041018;
-border:0;
-border-radius:10px;
-padding:10px 13px;
-font-weight:700;
-cursor:pointer
+label{
+display:block;
+color:var(--muted);
+font-size:13px;
+margin:13px 0 6px;
 }
 
-button:disabled{
-opacity:.5
-}
-
-button.ghost{
-background:var(--card2);
-color:var(--cyan);
-border:1px solid var(--border)
-}
-
-button.danger{
-background:#7f1d1d;
-color:#fee2e2;
-border:1px solid #ef4444
-}
-
-.box{
-margin-top:10px;
-padding:11px;
-border-radius:10px;
-background:rgba(0,240,255,.08);
+.login{
+width:calc(100% - 30px);
+max-width:390px;
+margin:13vh auto;
+padding:25px;
+background:var(--panel);
 border:1px solid var(--border);
-font-size:.85rem;
-overflow-wrap:anywhere
+border-radius:17px;
 }
 
-.box.ok{
-background:rgba(34,197,94,.16);
-border-color:var(--ok);
-color:#bbf7d0
+.login h1{
+color:var(--cyan);
+text-align:center;
 }
 
-.box.err{
-background:rgba(239,68,68,.18);
-border-color:var(--err);
-color:#fecaca
+.login button{
+width:100%;
+margin-top:14px;
 }
 
-.box.warn{
-background:rgba(245,158,11,.16);
-border-color:var(--warn);
-color:#fde68a
+#app{
+display:none;
+}
+
+.topbar{
+background:#101a2b;
+padding:15px 18px;
+border-bottom:1px solid var(--border);
+display:flex;
+justify-content:space-between;
+align-items:center;
+gap:10px;
+flex-wrap:wrap;
+}
+
+.brand{
+font-size:20px;
+font-weight:bold;
+color:var(--cyan);
+}
+
+.layout{
+display:grid;
+grid-template-columns:205px minmax(0,1fr);
+min-height:calc(100vh - 65px);
+}
+
+.sidebar{
+background:#0d1728;
+padding:14px 10px;
+border-right:1px solid var(--border);
+}
+
+.nav{
+display:block;
+width:100%;
+text-align:left;
+margin:5px 0;
+background:transparent;
+color:var(--muted);
+border:1px solid transparent;
+}
+
+.nav.active,.nav:hover{
+color:var(--cyan);
+background:#14263d;
+border-color:var(--border);
+}
+
+main{
+padding:18px;
+min-width:0;
+}
+
+.page{
+display:none;
+}
+
+.page.active{
+display:block;
+}
+
+.heading{
+font-size:21px;
+margin:0 0 16px;
+}
+
+.grid{
+display:grid;
+grid-template-columns:repeat(auto-fit,minmax(155px,1fr));
+gap:12px;
+}
+
+.card{
+background:var(--panel);
+border:1px solid var(--border);
+border-radius:12px;
+padding:15px;
+margin-bottom:13px;
+min-width:0;
+}
+
+.kpi-title{
+color:var(--muted);
+font-size:12px;
+}
+
+.kpi-value{
+color:var(--cyan);
+font-size:22px;
+font-weight:bold;
+margin-top:9px;
+overflow-wrap:anywhere;
+}
+
+.status{
+padding:12px;
+margin:12px 0;
+border:1px solid var(--border);
+border-radius:9px;
+background:#14263d;
+overflow-wrap:anywhere;
+}
+
+.status.success{
+border-color:var(--green);
+color:#a7f3c0;
+}
+
+.status.error{
+border-color:var(--red);
+color:#ffc1c1;
+}
+
+.status.wait{
+border-color:var(--yellow);
+color:#ffe4a3;
+}
+
+.section-title{
+color:var(--cyan);
+font-size:17px;
+margin:0 0 14px;
+}
+
+.actions{
+display:flex;
+gap:8px;
+flex-wrap:wrap;
+margin-top:12px;
+}
+
+.table-wrap{
+overflow-x:auto;
 }
 
 table{
 width:100%;
+min-width:540px;
 border-collapse:collapse;
-min-width:460px
 }
 
-th,td{
-padding:9px;
-border-bottom:1px solid rgba(255,255,255,.08);
+td,th{
+padding:11px 9px;
+border-bottom:1px solid var(--border);
+font-size:13px;
 text-align:left;
-font-size:.83rem
 }
 
-th{color:var(--cyan)}
-
-.tw{overflow-x:auto}
-
-.bar-bg{
-height:8px;
-background:rgba(255,255,255,.08);
-border-radius:20px;
-overflow:hidden
+th{
+color:var(--cyan);
 }
 
-.bar-fill{
-height:100%;
-background:linear-gradient(90deg,#0284c7,#00f0ff)
+.badge{
+display:inline-block;
+padding:5px 8px;
+border-radius:6px;
+font-size:11px;
+background:#173e31;
+color:#86efac;
 }
 
-#lockCard{
-max-width:430px;
-margin:12vh auto 0;
-padding:25px
+.badge.off{
+background:#481d2a;
+color:#fca5a5;
 }
 
-.login-title{
-text-align:center;
-margin-bottom:20px
-}
-
-.login-btn{
-width:100%;
-margin-top:12px
-}
-
-.small{
-font-size:12px;
+.muted{
 color:var(--muted);
-text-align:center;
-margin-top:12px
+font-size:12px;
 }
 
-@media(max-width:480px){
-body{padding:8px}
-.card{padding:12px}
+.progress{
+height:7px;
+background:#24364e;
+border-radius:10px;
+overflow:hidden;
+}
+
+.fill{
+height:100%;
+background:linear-gradient(90deg,var(--blue),var(--cyan));
+}
+
+@media(max-width:650px){
+
+.layout{
+grid-template-columns:1fr;
+}
+
+.sidebar{
+display:flex;
+overflow-x:auto;
+gap:5px;
+border-right:0;
+border-bottom:1px solid var(--border);
+padding:8px;
+}
+
+.nav{
+width:auto;
+white-space:nowrap;
+margin:0;
+}
+
+main{
+padding:11px;
+}
+
 }
 
 </style>
@@ -614,204 +838,240 @@ body{padding:8px}
 
 <body>
 
-<div class="wrap">
-
 <!-- LOGIN -->
 
-<div id="lockCard" class="card">
+<div class="login" id="loginPanel">
 
-<div class="login-title">
-<h1>CyberRelay</h1>
-<div class="muted">D1 Mini Secure Administration</div>
-</div>
+<h1>CYBERRELAY</h1>
 
-<label>Admin Password</label>
+<p class="muted" style="text-align:center">
+Router Administration Panel
+</p>
 
-<input
-id="loginPass"
-type="password"
-placeholder="Enter admin password"
-autocomplete="current-password"
->
+<label>Administrator Password</label>
 
-<button
-id="loginBtn"
-class="login-btn"
-onclick="login()"
->
-Unlock Dashboard
+<input id="loginPass" type="password"
+placeholder="Enter password">
+
+<button id="loginButton" onclick="login()">
+Login to Router
 </button>
 
-<div class="box" id="lockMsg">Panel Locked</div>
-
-<div class="small">
-CyberRelay Network Management
+<div class="status" id="loginMessage">
+Router Locked
 </div>
 
 </div>
 
-<!-- DASHBOARD -->
+<!-- MAIN APPLICATION -->
 
-<div id="app" style="display:none">
+<div id="app">
 
-<div class="card">
-
-<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+<header class="topbar">
 
 <div>
-<h1>CyberRelay D1 Mini</h1>
-<div class="muted">AP + STA NAT Router • 192.168.77.1</div>
+<div class="brand">CYBERRELAY</div>
+<div class="muted">D1 MINI ROUTER MANAGEMENT</div>
 </div>
 
-<div style="display:flex;gap:8px;flex-wrap:wrap">
-
-<button onclick="scanNet()">Scan Wi-Fi</button>
-
-<button class="ghost" onclick="refresh()">Refresh</button>
-
-<button class="ghost" onclick="lockPanel()">Lock</button>
-
+<div class="actions">
+<span id="topStatus" class="badge off">OFFLINE</span>
+<button class="secondary" onclick="refreshAll()">Refresh</button>
+<button class="danger" onclick="logout()">Logout</button>
 </div>
 
-</div>
+</header>
 
-<div class="kpis">
+<div class="layout">
 
-<div class="kpi">
-<div class="muted">UPSTREAM</div>
-<div class="kpi-v" id="kSta">-</div>
-</div>
+<aside class="sidebar">
 
-<div class="kpi">
-<div class="muted">NAPT</div>
-<div class="kpi-v" id="kNapt">-</div>
-</div>
+<button class="nav active" onclick="openPage('overview',this)">Overview</button>
 
-<div class="kpi">
-<div class="muted">CLIENTS</div>
-<div class="kpi-v" id="kCli">0</div>
-</div>
+<button class="nav" onclick="openPage('internet',this)">Internet</button>
 
-<div class="kpi">
-<div class="muted">FREE HEAP</div>
-<div class="kpi-v" id="kHeap">-</div>
-</div>
+<button class="nav" onclick="openPage('devices',this)">Connected Devices</button>
 
-</div>
+<button class="nav" onclick="openPage('wireless',this)">Wireless</button>
 
-<div class="box" id="status">Loading...</div>
+<button class="nav" onclick="openPage('scanner',this)">Wi-Fi Scanner</button>
 
-</div>
+<button class="nav" onclick="openPage('security',this)">Security</button>
+
+<button class="nav" onclick="openPage('system',this)">System</button>
+
+</aside>
+
+<main>
+
+<!-- OVERVIEW -->
+
+<section class="page active" id="overview">
+
+<h2 class="heading">Router Overview</h2>
 
 <div class="grid">
 
-<!-- UPSTREAM -->
+<div class="card">
+<div class="kpi-title">INTERNET</div>
+<div class="kpi-value" id="internetKPI">Offline</div>
+</div>
+
+<div class="card">
+<div class="kpi-title">NAPT STATUS</div>
+<div class="kpi-value" id="naptKPI">OFF</div>
+</div>
+
+<div class="card">
+<div class="kpi-title">CONNECTED DEVICES</div>
+<div class="kpi-value" id="clientKPI">0</div>
+</div>
+
+<div class="card">
+<div class="kpi-title">FREE MEMORY</div>
+<div class="kpi-value" id="heapKPI">-</div>
+</div>
+
+</div>
+
+<div class="card">
+<h3 class="section-title">Router Status</h3>
+<div class="status" id="mainStatus">Loading...</div>
+</div>
+
+<div class="card">
+<h3 class="section-title">Network Information</h3>
+<p>LAN IP: <b id="lanIP">192.168.77.1</b></p>
+<p>Upstream IP: <b id="wanIP">-</b></p>
+<p>Gateway: <b id="wanGateway">-</b></p>
+<p>DNS: <b id="wanDNS">-</b></p>
+<p>Upstream SSID: <b id="wanSSID">-</b></p>
+<p>Signal: <b id="wanSignal">-</b></p>
+</div>
+
+</section>
+
+<!-- INTERNET -->
+
+<section class="page" id="internet">
+
+<h2 class="heading">Internet Settings</h2>
 
 <div class="card">
 
-<h3>Upstream Relay (STA)</h3>
+<h3 class="section-title">Upstream Wi-Fi Connection</h3>
 
-<div id="staConnectBox">
+<label>Router SSID</label>
+<input id="staSSID" placeholder="Enter upstream SSID">
 
-<label>Target SSID</label>
-<input id="staSsid" placeholder="Router SSID">
+<label>Wi-Fi Password</label>
+<input id="staPassword" type="password"
+placeholder="Enter Wi-Fi password">
 
-<label>Password</label>
-<input id="staPass" type="password" placeholder="Wi-Fi Password">
+<div class="actions">
+<button onclick="connectSTA()">Connect & Enable Internet</button>
+<button class="danger" onclick="disconnectSTA()">Disconnect</button>
+</div>
 
-<div style="margin-top:10px">
-<button onclick="connectSta()">Connect & Relay</button>
+<div class="status" id="internetMessage">
+Not connected
 </div>
 
 </div>
 
-<div id="staConnectedBox" style="display:none">
+</section>
 
-<div class="box ok" id="staInfo">Connected</div>
+<!-- DEVICES -->
 
-<div style="margin-top:10px">
-<button class="danger" onclick="disconnectSta()">Disconnect Relay</button>
-</div>
+<section class="page" id="devices">
 
-</div>
-
-</div>
-
-<!-- AP SETTINGS -->
+<h2 class="heading">Connected Devices</h2>
 
 <div class="card">
 
-<h3>Customize AP & Admin Password</h3>
-
-<label>AP SSID</label>
-<input id="apSsid">
-
-<label>AP Password (8+ characters or blank)</label>
-<input id="apPass" type="password">
-
-<div style="margin-top:8px">
-<button class="ghost" onclick="saveAp()">Save AP</button>
+<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
+<h3 class="section-title">Live Client List</h3>
+<button class="secondary" onclick="refreshAll()">Refresh List</button>
 </div>
 
-<label>New Admin Password (8+ characters)</label>
-<input id="newAdminPass" type="password">
-
-<div style="margin-top:8px">
-<button class="ghost" onclick="changeAdmin()">Change Admin Pass</button>
-</div>
-
-</div>
-
-</div>
-
-<!-- CLIENTS -->
-
-<div class="card">
-
-<h3>Connected Clients (AP)</h3>
-
-<div class="tw">
-
+<div class="table-wrap">
 <table>
 
 <thead>
 <tr>
 <th>#</th>
-<th>MAC</th>
-<th>Watch</th>
+<th>MAC Address</th>
+<th>IP Address</th>
+<th>Action</th>
 </tr>
 </thead>
 
-<tbody id="cRows"></tbody>
+<tbody id="deviceRows">
+<tr><td colspan="4">Loading...</td></tr>
+</tbody>
 
 </table>
-
 </div>
 
 </div>
 
-<!-- SCANNER -->
+</section>
+
+<!-- WIRELESS -->
+
+<section class="page" id="wireless">
+
+<h2 class="heading">Wireless Settings</h2>
 
 <div class="card">
 
-<h3>Network Analyzer</h3>
+<h3 class="section-title">Access Point Configuration</h3>
 
-<div class="tw">
+<label>Wi-Fi Network Name</label>
+<input id="apSSID">
+
+<label>Wi-Fi Password (8+ characters or blank)</label>
+<input id="apPassword" type="password">
+
+<div class="actions">
+<button onclick="saveAP()">Save Wireless Settings</button>
+</div>
+
+<div class="status" id="apMessage">
+Current AP Settings
+</div>
+
+</div>
+
+</section>
+
+<!-- SCANNER -->
+
+<section class="page" id="scanner">
+
+<h2 class="heading">Wi-Fi Analyzer</h2>
+
+<div class="card">
+
+<button onclick="scanWiFi()">Scan Available Networks</button>
+
+<div class="table-wrap" style="margin-top:15px">
 
 <table>
 
 <thead>
 <tr>
 <th>SSID</th>
-<th>Ch</th>
-<th>Sec</th>
+<th>Channel</th>
+<th>Security</th>
 <th>RSSI</th>
-<th>Signal</th>
-<th>Use</th>
+<th>Action</th>
 </tr>
 </thead>
 
-<tbody id="nRows"></tbody>
+<tbody id="scanRows">
+<tr><td colspan="5">Press Scan</td></tr>
+</tbody>
 
 </table>
 
@@ -819,22 +1079,94 @@ CyberRelay Network Management
 
 </div>
 
+</section>
+
+<!-- SECURITY -->
+
+<section class="page" id="security">
+
+<h2 class="heading">Security Management</h2>
+
+<div class="card">
+
+<h3 class="section-title">Blocked Devices</h3>
+
+<div class="table-wrap">
+
+<table>
+
+<thead>
+<tr>
+<th>#</th>
+<th>MAC Address</th>
+<th>Action</th>
+</tr>
+</thead>
+
+<tbody id="blockedRows">
+<tr><td colspan="3">Loading...</td></tr>
+</tbody>
+
+</table>
+
 </div>
 
+</div>
+
+<div class="card">
+
+<h3 class="section-title">Administrator Password</h3>
+
+<label>New Password</label>
+<input id="adminNewPassword" type="password">
+
+<button style="margin-top:12px" onclick="changeAdmin()">
+Update Admin Password
+</button>
+
+</div>
+
+</section>
+
+<!-- SYSTEM -->
+
+<section class="page" id="system">
+
+<h2 class="heading">System Information</h2>
+
+<div class="card">
+
+<p>Device: ESP8266 D1 Mini</p>
+<p>Firmware: CyberRelay Router v3.0</p>
+<p>AP IP: <b id="systemIP">192.168.77.1</b></p>
+<p>AP MAC: <b id="apMAC">-</b></p>
+<p>STA MAC: <b id="staMAC">-</b></p>
+<p>Flash Size: <b id="flashSize">-</b></p>
+<p>Free Heap: <b id="systemHeap">-</b></p>
+<p>Uptime: <b id="uptime">-</b></p>
+<p>NAPT Entries: <b>1000</b></p>
+<p>Maximum Clients: <b>4</b></p>
+
+</div>
+
+</section>
+
+</main>
+</div>
 </div>
 
 <script>
 
 var token='';
-var watch={};
-var scanData=[];
-var pollTimer=null;
-var refreshTimer=null;
+var scanResults=[];
 
-function esc(s){
+function $(id){
+return document.getElementById(id);
+}
+
+function escapeHTML(s){
 
 return String(s).replace(/[&<>"']/g,function(c){
-
 return {
 '&':'&amp;',
 '<':'&lt;',
@@ -842,54 +1174,22 @@ return {
 '"':'&quot;',
 "'":'&#39;'
 }[c];
-
 });
 
 }
-
-function showApp(ok){
-
-document.getElementById('lockCard').style.display=
-ok?'none':'block';
-
-document.getElementById('app').style.display=
-ok?'block':'none';
-
-}
-
-function banner(state,msg){
-
-var el=document.getElementById('status');
-
-el.className='box '+(
-state==='success'?'ok':
-state==='failed'?'err':
-state==='connecting'?'warn':''
-);
-
-el.textContent=msg;
-
-}
-
-// ----------------------------------------
-// HTTP REQUEST
-// ----------------------------------------
 
 function request(method,url,body,callback){
 
 var x=new XMLHttpRequest();
 
 x.open(method,url,true);
-
-x.timeout=12000;
+x.timeout=15000;
 
 if(method==='POST'){
-
 x.setRequestHeader(
 'Content-Type',
 'application/x-www-form-urlencoded'
 );
-
 }
 
 x.onreadystatechange=function(){
@@ -900,41 +1200,40 @@ if(x.status===401){
 
 token='';
 
-clearTimeout(pollTimer);
+localStorage.removeItem('cyber_token');
 
-showApp(false);
+$('app').style.display='none';
+$('loginPanel').style.display='block';
 
-document.getElementById('lockMsg').textContent=
-'Session expired. Login again.';
+$('loginMessage').textContent='Session expired. Login again.';
 
-callback('Unauthorized');
+if(callback)callback('Unauthorized');
 
 return;
-
 }
 
 if(x.status>=200 && x.status<300){
 
 try{
-callback(null,JSON.parse(x.responseText));
+if(callback)callback(null,JSON.parse(x.responseText));
 }catch(e){
-callback('Invalid server response');
+if(callback)callback('Invalid JSON');
 }
 
 }else{
 
-callback('HTTP Error '+x.status);
+if(callback)callback('HTTP '+x.status);
 
 }
 
 };
 
 x.onerror=function(){
-callback('Connection error');
+if(callback)callback('Connection error');
 };
 
 x.ontimeout=function(){
-callback('Request timeout');
+if(callback)callback('Timeout');
 };
 
 x.send(body||null);
@@ -943,54 +1242,36 @@ x.send(body||null);
 
 function post(url,data,callback){
 
-var body=[];
-
 data.t=token;
 
-for(var key in data){
+var parts=[];
 
-body.push(
-encodeURIComponent(key)+'='+
-encodeURIComponent(data[key])
+for(var k in data){
+
+parts.push(
+encodeURIComponent(k)+'='+
+encodeURIComponent(data[k])
 );
 
 }
 
-request(
-'POST',
-url,
-body.join('&'),
-callback
-);
+request('POST',url,parts.join('&'),callback);
 
 }
 
-// ----------------------------------------
-// LOGIN
-// ----------------------------------------
+// ---------------- LOGIN ----------------
 
 function login(){
 
-var btn=document.getElementById('loginBtn');
-
-var msg=document.getElementById('lockMsg');
-
-var pass=document.getElementById('loginPass').value;
+var pass=$('loginPass').value;
 
 if(!pass){
-
-msg.className='box err';
-msg.textContent='Enter admin password.';
-
+$('loginMessage').textContent='Password required';
 return;
-
 }
 
-btn.disabled=true;
-btn.textContent='Authenticating...';
-
-msg.className='box warn';
-msg.textContent='Checking credentials...';
+$('loginButton').disabled=true;
+$('loginButton').textContent='Checking...';
 
 request(
 'POST',
@@ -998,65 +1279,77 @@ request(
 'pass='+encodeURIComponent(pass),
 function(err,d){
 
-btn.disabled=false;
-btn.textContent='Unlock Dashboard';
+$('loginButton').disabled=false;
+$('loginButton').textContent='Login to Router';
 
 if(err){
-
-msg.className='box err';
-msg.textContent=err;
-
+$('loginMessage').textContent=err;
 return;
-
 }
 
-if(d && d.ok && d.token){
+if(d.ok){
 
 token=d.token;
 
-showApp(true);
+localStorage.setItem('cyber_token',token);
 
-refresh();
+$('loginPanel').style.display='none';
+$('app').style.display='block';
 
-setTimeout(scanNet,500);
+refreshAll();
 
 return;
-
 }
 
-msg.className='box err';
-
-msg.textContent=d.message||'Wrong password';
+$('loginMessage').textContent=d.message||'Login failed';
 
 });
 
 }
 
-document.getElementById('loginPass').addEventListener(
-'keydown',function(e){
+$('loginPass').addEventListener('keydown',function(e){
 if(e.key==='Enter')login();
-}
-);
+});
 
-function lockPanel(){
+// ---------------- LOGOUT ----------------
+
+function logout(){
 
 token='';
 
-clearTimeout(pollTimer);
+localStorage.removeItem('cyber_token');
 
-showApp(false);
+$('app').style.display='none';
+$('loginPanel').style.display='block';
 
-document.getElementById('loginPass').value='';
-
-document.getElementById('lockMsg').textContent='Panel Locked';
+$('loginPass').value='';
 
 }
 
-// ----------------------------------------
-// REFRESH
-// ----------------------------------------
+// ---------------- NAVIGATION ----------------
 
-function refresh(){
+function openPage(id,button){
+
+document.querySelectorAll('.page').forEach(function(p){
+p.classList.remove('active');
+});
+
+document.querySelectorAll('.nav').forEach(function(p){
+p.classList.remove('active');
+});
+
+$(id).classList.add('active');
+
+button.classList.add('active');
+
+if(id==='devices'||id==='security')
+refreshAll();
+
+}
+
+// ---------------- STATUS ----------------
+
+function refreshAll(){
 
 if(!token)return;
 
@@ -1066,183 +1359,179 @@ request(
 null,
 function(err,d){
 
-if(err || !d)return;
+if(err||!d)return;
 
-document.getElementById('kSta').textContent=
-d.sta_connected?d.sta_ip:
-d.conn_state==='connecting'?'Connecting...':'Offline';
+$('internetKPI').textContent=
+d.sta_connected?'ONLINE':'OFFLINE';
 
-document.getElementById('kNapt').textContent=
-d.napt_enabled?'ON':'OFF';
+$('naptKPI').textContent=
+d.napt_enabled?'ACTIVE':'OFF';
 
-document.getElementById('kCli').textContent=
-d.clients.length;
+$('clientKPI').textContent=d.clients.length;
 
-document.getElementById('kHeap').textContent=
+$('heapKPI').textContent=
 (d.heap/1024).toFixed(1)+' KB';
 
-banner(d.conn_state,d.message);
+$('mainStatus').textContent=d.message;
 
-var ap=document.getElementById('apSsid');
+$('mainStatus').className='status '+(
+d.napt_enabled?'success':
+d.conn_state==='connecting'?'wait':
+d.conn_state==='failed'?'error':''
+);
 
-if(document.activeElement!==ap){
-ap.value=d.ap_ssid;
+$('topStatus').textContent=
+d.napt_enabled?'INTERNET ONLINE':'OFFLINE';
+
+$('topStatus').className=
+d.napt_enabled?'badge':'badge off';
+
+$('lanIP').textContent=d.ap_ip;
+
+$('wanIP').textContent=d.sta_ip;
+
+$('wanGateway').textContent=d.gateway;
+
+$('wanDNS').textContent=d.dns;
+
+$('wanSSID').textContent=d.sta_ssid||'-';
+
+$('wanSignal').textContent=
+d.sta_connected?d.rssi+' dBm':'-';
+
+$('systemIP').textContent=d.ap_ip;
+$('apMAC').textContent=d.ap_mac;
+$('staMAC').textContent=d.sta_mac;
+
+$('flashSize').textContent=
+(d.flash/1048576).toFixed(1)+' MB';
+
+$('systemHeap').textContent=d.heap+' bytes';
+
+$('uptime').textContent=d.uptime+' seconds';
+
+if(document.activeElement!==$('apSSID'))
+$('apSSID').value=d.ap_ssid;
+
+renderClients(d.clients);
+
+renderBlocked(d.blocked);
+
+if(d.conn_state==='connecting'){
+$('internetMessage').textContent=d.message;
 }
 
-document.getElementById('staConnectBox').style.display=
-d.sta_connected?'none':'block';
-
-document.getElementById('staConnectedBox').style.display=
-d.sta_connected?'block':'none';
-
-document.getElementById('staInfo').textContent=
-d.sta_ssid+' • '+d.sta_ip;
-
-var html='';
-
-if(!d.clients.length){
-
-html='<tr><td colspan="3">No clients connected</td></tr>';
+}
+);
 
 }
 
-for(var i=0;i<d.clients.length;i++){
+function renderClients(clients){
 
-var mac=d.clients[i];
+var h='';
 
-html+='<tr>'+
+if(!clients.length){
+h='<tr><td colspan="4">No connected devices</td></tr>';
+}
+
+clients.forEach(function(c,i){
+
+h+='<tr>'+
 '<td>'+(i+1)+'</td>'+
-'<td>'+esc(mac)+'</td>'+
-'<td><button class="ghost" data-mac="'+
-esc(mac)+'">'+
-(watch[mac]?'Flagged':'Normal')+
-'</button></td>'+
+'<td>'+escapeHTML(c.mac)+'</td>'+
+'<td>'+escapeHTML(c.ip)+'</td>'+
+'<td><button class="danger" data-block="'+
+escapeHTML(c.mac)+'">Block</button></td>'+
 '</tr>';
-
-}
-
-document.getElementById('cRows').innerHTML=html;
 
 });
 
+$('deviceRows').innerHTML=h;
+
 }
 
-// Client watch buttons
+function renderBlocked(items){
 
-document.getElementById('cRows').addEventListener(
-'click',function(e){
+var h='';
 
-var mac=e.target.getAttribute('data-mac');
+if(!items.length){
+h='<tr><td colspan="3">No blocked devices</td></tr>';
+}
+
+items.forEach(function(mac,i){
+
+h+='<tr>'+
+'<td>'+(i+1)+'</td>'+
+'<td>'+escapeHTML(mac)+'</td>'+
+'<td><button class="secondary" data-unblock="'+
+escapeHTML(mac)+'">Unblock</button></td>'+
+'</tr>';
+
+});
+
+$('blockedRows').innerHTML=h;
+
+}
+
+// ---------------- BLOCK ----------------
+
+$('deviceRows').addEventListener('click',function(e){
+
+var mac=e.target.getAttribute('data-block');
 
 if(!mac)return;
 
-watch[mac]=!watch[mac];
+if(!confirm('Block device '+mac+'?'))return;
 
-refresh();
-
-}
-);
-
-// ----------------------------------------
-// WIFI SCANNER
-// ----------------------------------------
-
-function pickSSID(index){
-
-if(!scanData[index])return;
-
-document.getElementById('staSsid').value=
-scanData[index].ssid;
-
-}
-
-function scanNet(){
-
-if(!token)return;
-
-var rows=document.getElementById('nRows');
-
-rows.innerHTML='<tr><td colspan="6">Scanning networks...</td></tr>';
-
-request(
-'GET',
-'/api/scan?t='+encodeURIComponent(token),
-null,
+post(
+'/api/device/block',
+{mac:mac},
 function(err,d){
 
-if(err || !d){
+$('mainStatus').textContent=
+err||d.message;
 
-rows.innerHTML='<tr><td colspan="6">Scan failed</td></tr>';
-
-return;
-
-}
-
-scanData=d.networks||[];
-
-scanData.sort(function(a,b){
-return b.rssi-a.rssi;
-});
-
-var html='';
-
-for(var i=0;i<scanData.length;i++){
-
-var n=scanData[i];
-
-var strength=Math.max(
-5,
-Math.min(100,Math.round((n.rssi+95)*2))
-);
-
-html+='<tr>'+
-'<td>'+esc(n.ssid||'[Hidden]')+'</td>'+
-'<td>'+n.channel+'</td>'+
-'<td>'+esc(n.enc)+'</td>'+
-'<td>'+n.rssi+' dBm</td>'+
-'<td style="min-width:85px">'+
-'<div class="bar-bg"><div class="bar-fill" style="width:'+
-strength+'%"></div></div></td>'+
-'<td><button class="ghost" data-index="'+i+'">Use</button></td>'+
-'</tr>';
-
-}
-
-rows.innerHTML=html||'<tr><td colspan="6">No networks found</td></tr>';
+setTimeout(refreshAll,300);
 
 });
 
-}
+});
 
-document.getElementById('nRows').addEventListener(
-'click',function(e){
+// ---------------- UNBLOCK ----------------
 
-var index=e.target.getAttribute('data-index');
+$('blockedRows').addEventListener('click',function(e){
 
-if(index!==null)pickSSID(Number(index));
+var mac=e.target.getAttribute('data-unblock');
 
-}
-);
+if(!mac)return;
 
-// ----------------------------------------
-// CONNECT STA
-// ----------------------------------------
+post(
+'/api/device/unblock',
+{mac:mac},
+function(err,d){
 
-function connectSta(){
+$('mainStatus').textContent=
+err||d.message;
 
-var ssid=document.getElementById('staSsid').value;
+refreshAll();
 
-var pass=document.getElementById('staPass').value;
+});
+
+});
+
+// ---------------- CONNECT ----------------
+
+function connectSTA(){
+
+var ssid=$('staSSID').value;
+var pass=$('staPassword').value;
 
 if(!ssid){
-
-banner('failed','SSID is required');
-
+$('internetMessage').textContent='SSID required';
 return;
-
 }
 
-banner('connecting','Connecting to upstream router...');
+$('internetMessage').textContent='Connecting...';
 
 post(
 '/api/sta',
@@ -1252,80 +1541,53 @@ pass:pass
 },
 function(err,d){
 
-if(err){
+$('internetMessage').textContent=
+err||d.message;
 
-banner('failed',err);
-
-return;
-
-}
-
-banner(d.conn_state,d.message);
-
-clearTimeout(pollTimer);
-
-pollTimer=setTimeout(refresh,1500);
+refreshAll();
 
 });
 
 }
 
-// ----------------------------------------
-// DISCONNECT STA
-// ----------------------------------------
+// ---------------- DISCONNECT ----------------
 
-function disconnectSta(){
+function disconnectSTA(){
 
-if(!confirm('Disconnect from upstream Wi-Fi?'))return;
+if(!confirm('Disconnect upstream Wi-Fi?'))return;
 
 post(
 '/api/sta/disconnect',
 {},
 function(err,d){
 
-if(err){
+$('internetMessage').textContent=
+err||d.message;
 
-banner('failed',err);
-
-return;
-
-}
-
-banner('idle',d.message);
-
-setTimeout(refresh,500);
+refreshAll();
 
 });
 
 }
 
-// ----------------------------------------
-// SAVE AP
-// ----------------------------------------
+// ---------------- AP SETTINGS ----------------
 
-function saveAp(){
+function saveAP(){
 
-var ssid=document.getElementById('apSsid').value;
-
-var pass=document.getElementById('apPass').value;
+var ssid=$('apSSID').value;
+var pass=$('apPassword').value;
 
 if(!ssid){
-
-banner('failed','SSID required');
-
+$('apMessage').textContent='SSID required';
 return;
-
 }
 
 if(pass.length>0 && pass.length<8){
-
-banner('failed','AP password must be at least 8 characters');
-
+$('apMessage').textContent='Minimum 8 characters';
 return;
-
 }
 
-if(!confirm('Apply new AP settings? Your devices may disconnect.'))return;
+if(!confirm('Apply new Wi-Fi settings?'))return;
 
 post(
 '/api/ap',
@@ -1335,131 +1597,164 @@ pass:pass
 },
 function(err,d){
 
-if(err){
+$('apMessage').textContent=
+err||d.message;
 
-banner('failed',err);
+$('apPassword').value='';
 
-return;
-
-}
-
-banner('idle',d.message);
-
-document.getElementById('apPass').value='';
-
-setTimeout(refresh,1000);
+refreshAll();
 
 });
 
 }
 
-// ----------------------------------------
-// CHANGE ADMIN PASSWORD
-// ----------------------------------------
+// ---------------- ADMIN PASSWORD ----------------
 
 function changeAdmin(){
 
-var pass=document.getElementById('newAdminPass').value;
+var p=$('adminNewPassword').value;
 
-if(pass.length<8){
-
-banner('failed','Minimum 8 characters required');
-
+if(p.length<8){
+alert('Minimum 8 characters required');
 return;
-
 }
 
 post(
 '/api/admin/pass',
-{
-pass:pass
-},
+{pass:p},
 function(err,d){
 
-if(err){
+alert(err||d.message);
 
-banner('failed',err);
-
-return;
-
-}
-
-document.getElementById('newAdminPass').value='';
-
-banner('success',d.message);
+$('adminNewPassword').value='';
 
 });
 
 }
 
-// ----------------------------------------
-// AUTOMATIC STATUS
-// ----------------------------------------
+// ---------------- SCANNER ----------------
 
-setInterval(function(){
+function scanWiFi(){
 
-if(token && document.visibilityState==='visible'){
+$('scanRows').innerHTML=
+'<tr><td colspan="5">Scanning...</td></tr>';
 
-refresh();
+request(
+'GET',
+'/api/scan?t='+encodeURIComponent(token),
+null,
+function(err,d){
+
+if(err||!d){
+$('scanRows').innerHTML=
+'<tr><td colspan="5">Scan failed</td></tr>';
+return;
+}
+
+scanResults=d.networks;
+
+var h='';
+
+scanResults.forEach(function(n,i){
+
+h+='<tr>'+
+'<td>'+escapeHTML(n.ssid||'[Hidden]')+'</td>'+
+'<td>'+n.channel+'</td>'+
+'<td>'+escapeHTML(n.enc)+'</td>'+
+'<td>'+n.rssi+' dBm</td>'+
+'<td><button class="secondary" data-use="'+i+'">Use</button></td>'+
+'</tr>';
+
+});
+
+$('scanRows').innerHTML=
+h||'<tr><td colspan="5">No networks</td></tr>';
+
+});
 
 }
 
-},5000);
+$('scanRows').addEventListener('click',function(e){
+
+var i=e.target.getAttribute('data-use');
+
+if(i===null)return;
+
+$('staSSID').value=scanResults[Number(i)].ssid;
+
+openPage('internet',document.querySelectorAll('.nav')[1]);
+
+});
+
+// ---------------- AUTO UPDATE ----------------
+
+setInterval(function(){
+
+if(token && document.visibilityState==='visible')
+refreshAll();
+
+},4000);
+
+// ---------------- RESTORE SESSION ----------------
+
+token=localStorage.getItem('cyber_token')||'';
+
+if(token){
+
+$('loginPanel').style.display='none';
+$('app').style.display='block';
+
+refreshAll();
+
+}
 
 </script>
 
 </body>
 </html>
-)=====";
 
-// =====================================================
-// WEB SERVER HANDLERS
-// =====================================================
+)HTML";
 
-void sendNoCache() {
-
-  server.sendHeader("Cache-Control", "no-store");
-  server.sendHeader("Pragma", "no-cache");
-  server.sendHeader("X-Content-Type-Options", "nosniff");
-}
+// ==========================================================
+// WEB ROUTES
+// ==========================================================
 
 void handleRoot() {
 
-  sendNoCache();
+  noCache();
 
-  server.send_P(200, "text/html", PAGE_HTML);
+  server.send_P(200,"text/html",HTML);
 }
 
 // ---------------- LOGIN ----------------
 
 void handleLogin() {
 
-  sendNoCache();
+  noCache();
 
-  String p = server.arg("pass");
+  String p=server.arg("pass");
 
-  if (p == adminPass && p.length() > 0) {
+  if(p==adminPassword && p.length()>0) {
 
-    activeToken =
-      String(ESP.random(), HEX) +
-      String(ESP.random(), HEX) +
-      String(micros(), HEX);
+    sessionToken=
+      String(ESP.getChipId(),HEX)+
+      String(ESP.getCycleCount(),HEX)+
+      String(random(100000,999999),HEX);
 
-    lastSessionActivity = millis();
+    lastActivity=millis();
 
-    String json =
-      "{\"ok\":true,\"token\":\"" +
-      activeToken +
-      "\"}";
-
-    server.send(200, "application/json", json);
+    server.send(
+      200,
+      "application/json",
+      "{\"ok\":true,\"token\":\""+sessionToken+"\"}"
+    );
 
   } else {
 
     server.send(
-      401,
+      200,
       "application/json",
-      "{\"ok\":false,\"message\":\"Incorrect admin password\"}"
+      "{\"ok\":false,\"message\":\"Wrong password\"}"
     );
   }
 }
@@ -1468,273 +1763,370 @@ void handleLogin() {
 
 void handleStatus() {
 
-  sendNoCache();
+  noCache();
 
-  if (!checkToken()) {
-    sendUnauthorized();
+  if(!authenticated()) {
+    unauthorized();
     return;
   }
 
-  bool connected = WiFi.status() == WL_CONNECTED;
+  bool connected=WiFi.status()==WL_CONNECTED;
 
-  struct station_info* info =
+  String clients="[";
+
+  struct station_info* info=
     wifi_softap_get_station_info();
 
-  String clients = "[";
-  bool first = true;
+  bool first=true;
 
-  while (info != nullptr) {
+  while(info!=nullptr) {
 
-    if (!first) clients += ",";
+    if(!first)clients+=",";
 
-    clients += "\"";
-    clients += macToString(info->bssid);
-    clients += "\"";
+    String mac=macString(info->bssid);
+    String ip=IPAddress(info->ip.addr).toString();
 
-    first = false;
+    clients+="{\"mac\":\""+mac+
+             "\",\"ip\":\""+ip+"\"}";
 
-    info = STAILQ_NEXT(info, next);
+    first=false;
+
+    info=STAILQ_NEXT(info,next);
   }
 
   wifi_softap_free_station_info();
 
-  String json = "{";
+  String blocked="[";
 
-  json += "\"sta_connected\":";
-  json += connected ? "true" : "false";
+  for(int i=0;i<blockedCount;i++) {
 
-  json += ",\"sta_ssid\":\"";
-  json += escapeJson(
-    connected ? WiFi.SSID() : targetStaSSID
-  );
+    if(i)blocked+=",";
 
-  json += "\",\"sta_ip\":\"";
-  json += connected ?
-    WiFi.localIP().toString() : "0.0.0.0";
+    blocked+="\""+macString(blockedMACs[i])+"\"";
+  }
 
-  json += "\",\"ap_ssid\":\"";
-  json += escapeJson(currentApSSID);
+  blocked+="]";
 
-  json += "\",\"napt_enabled\":";
-  json += naptEnabled ? "true" : "false";
+  String json="{";
 
-  json += ",\"heap\":";
-  json += String(ESP.getFreeHeap());
+  json+="\"sta_connected\":";
+  json+=connected?"true":"false";
 
-  json += ",\"clients\":";
-  json += clients;
+  json+=",\"napt_enabled\":";
+  json+=naptActive?"true":"false";
 
-  json += ",\"conn_state\":\"";
-  json += connState;
+  json+=",\"conn_state\":\""+connectionState+"\"";
 
-  json += "\",\"message\":\"";
-  json += escapeJson(statusMsg);
+  json+=",\"message\":\""+jsonEscape(statusMessage)+"\"";
 
-  json += "\"}";
+  json+=",\"sta_ssid\":\""+
+        jsonEscape(connected?WiFi.SSID():upstreamSSID)+"\"";
 
-  server.send(200, "application/json", json);
+  json+=",\"sta_ip\":\""+
+        String(connected?WiFi.localIP().toString():"0.0.0.0")+"\"";
+
+  json+=",\"gateway\":\""+
+        String(connected?WiFi.gatewayIP().toString():"0.0.0.0")+"\"";
+
+  json+=",\"dns\":\""+
+        String(connected?WiFi.dnsIP(0).toString():"0.0.0.0")+"\"";
+
+  json+=",\"rssi\":";
+  json+=connected?String(WiFi.RSSI()):"0";
+
+  json+=",\"ap_ip\":\""+WiFi.softAPIP().toString()+"\"";
+
+  json+=",\"ap_ssid\":\""+jsonEscape(apSSID)+"\"";
+
+  json+=",\"ap_mac\":\""+WiFi.softAPmacAddress()+"\"";
+
+  json+=",\"sta_mac\":\""+WiFi.macAddress()+"\"";
+
+  json+=",\"heap\":"+String(ESP.getFreeHeap());
+
+  json+=",\"flash\":"+String(ESP.getFlashChipRealSize());
+
+  json+=",\"uptime\":"+String((millis()-bootTime)/1000);
+
+  json+=",\"clients\":"+clients;
+
+  json+=",\"blocked\":"+blocked;
+
+  json+="}";
+
+  server.send(200,"application/json",json);
 }
 
-// ---------------- WIFI SCAN ----------------
+// ---------------- SCAN ----------------
 
 void handleScan() {
 
-  sendNoCache();
+  noCache();
 
-  if (!checkToken()) {
-    sendUnauthorized();
+  if(!authenticated()) {
+    unauthorized();
     return;
   }
 
-  int n = WiFi.scanNetworks(false, true);
+  int n=WiFi.scanNetworks(false,true);
 
-  if (n < 0) {
-
+  if(n<0) {
     server.send(
       500,
       "application/json",
       "{\"networks\":[]}"
     );
-
     return;
   }
 
-  String json = "{\"networks\":[";
+  String json="{\"networks\":[";
 
-  for (int i = 0; i < n; i++) {
+  for(int i=0;i<n;i++) {
 
-    if (i > 0) json += ",";
+    if(i)json+=",";
 
-    json += "{";
+    json+="{\"ssid\":\""+jsonEscape(WiFi.SSID(i))+"\"";
 
-    json += "\"ssid\":\"";
-    json += escapeJson(WiFi.SSID(i));
+    json+=",\"channel\":"+String(WiFi.channel(i));
 
-    json += "\",\"channel\":";
-    json += String(WiFi.channel(i));
+    json+=",\"rssi\":"+String(WiFi.RSSI(i));
 
-    json += ",\"rssi\":";
-    json += String(WiFi.RSSI(i));
+    json+=",\"enc\":\""+
+          encryptionText(WiFi.encryptionType(i))+"\"}";
 
-    json += ",\"enc\":\"";
-    json += encTypeToText(WiFi.encryptionType(i));
-
-    json += "\"}";
   }
 
-  json += "]}";
+  json+="]}";
 
   WiFi.scanDelete();
 
-  server.send(200, "application/json", json);
+  server.send(200,"application/json",json);
 }
 
-// ---------------- STA CONNECT ----------------
+// ---------------- CONNECT ----------------
 
-void handleStaConnect() {
+void handleConnect() {
 
-  sendNoCache();
+  noCache();
 
-  if (!checkToken()) {
-    sendUnauthorized();
+  if(!authenticated()) {
+    unauthorized();
     return;
   }
 
-  String ssid = server.arg("ssid");
-  String pass = server.arg("pass");
+  String ssid=server.arg("ssid");
+  String pass=server.arg("pass");
 
-  if (ssid.length() < 1 || ssid.length() > 32) {
+  ssid.trim();
+
+  if(ssid.length()<1 || ssid.length()>32 ||
+     pass.length()>63) {
 
     server.send(
       400,
       "application/json",
-      "{\"message\":\"Invalid SSID\"}"
+      "{\"message\":\"Invalid Wi-Fi credentials\"}"
     );
 
     return;
   }
 
-  if (pass.length() > 63) {
+  disableNAPT();
 
-    server.send(
-      400,
-      "application/json",
-      "{\"message\":\"Invalid password length\"}"
-    );
-
-    return;
-  }
-
-  disableNatRelay();
-
-  targetStaSSID = ssid;
-
-  WiFi.disconnect();
+  WiFi.disconnect(false);
 
   delay(100);
 
   WiFi.mode(WIFI_AP_STA);
 
+  upstreamSSID=ssid;
+
   WiFi.begin(
-    targetStaSSID.c_str(),
+    ssid.c_str(),
     pass.c_str()
   );
 
-  staConnectPending = true;
+  connectPending=true;
 
-  lastConnectTry = millis();
+  connectStarted=millis();
 
-  connState = "connecting";
+  connectionState="connecting";
 
-  statusMsg = "Connecting to " + targetStaSSID;
+  statusMessage="Connecting to "+ssid;
 
   server.send(
     200,
     "application/json",
-    "{\"conn_state\":\"connecting\",\"message\":\"Connection started\"}"
+    "{\"message\":\"Connection started\",\"conn_state\":\"connecting\"}"
   );
 }
 
-// ---------------- STA DISCONNECT ----------------
+// ---------------- DISCONNECT ----------------
 
-void handleStaDisconnect() {
+void handleDisconnect() {
 
-  sendNoCache();
+  noCache();
 
-  if (!checkToken()) {
-    sendUnauthorized();
+  if(!authenticated()) {
+    unauthorized();
     return;
   }
 
-  staConnectPending = false;
+  connectPending=false;
 
-  targetStaSSID = "";
-
-  disableNatRelay();
+  disableNAPT();
 
   WiFi.disconnect(false);
 
   WiFi.mode(WIFI_AP_STA);
 
-  connState = "idle";
+  upstreamSSID="";
 
-  statusMsg = "Upstream disconnected. AP remains active.";
+  connectionState="idle";
+
+  statusMessage="Upstream disconnected. AP is active.";
 
   server.send(
     200,
     "application/json",
-    "{\"message\":\"Upstream disconnected successfully\"}"
+    "{\"message\":\"Upstream disconnected\"}"
   );
 }
 
-// ---------------- AP UPDATE ----------------
+// ---------------- BLOCK DEVICE ----------------
 
-void handleApUpdate() {
+void handleBlock() {
 
-  sendNoCache();
+  noCache();
 
-  if (!checkToken()) {
-    sendUnauthorized();
+  if(!authenticated()) {
+    unauthorized();
     return;
   }
 
-  String ssid = server.arg("ssid");
-  String pass = server.arg("pass");
+  uint8_t mac[6];
+
+  if(!parseMAC(server.arg("mac"),mac)) {
+
+    server.send(
+      400,
+      "application/json",
+      "{\"message\":\"Invalid MAC address\"}"
+    );
+
+    return;
+  }
+
+  if(isBlocked(mac)) {
+
+    server.send(
+      200,
+      "application/json",
+      "{\"message\":\"Device already blocked\"}"
+    );
+
+    return;
+  }
+
+  if(blockedCount>=MAX_BLOCKED) {
+
+    server.send(
+      400,
+      "application/json",
+      "{\"message\":\"Blocklist is full\"}"
+    );
+
+    return;
+  }
+
+  blockDevice(mac);
+
+  server.send(
+    200,
+    "application/json",
+    "{\"message\":\"Device added to blocklist and deauthentication requested\"}"
+  );
+}
+
+// ---------------- UNBLOCK DEVICE ----------------
+
+void handleUnblock() {
+
+  noCache();
+
+  if(!authenticated()) {
+    unauthorized();
+    return;
+  }
+
+  uint8_t mac[6];
+
+  if(!parseMAC(server.arg("mac"),mac)) {
+
+    server.send(
+      400,
+      "application/json",
+      "{\"message\":\"Invalid MAC address\"}"
+    );
+
+    return;
+  }
+
+  if(!unblockDevice(mac)) {
+
+    server.send(
+      404,
+      "application/json",
+      "{\"message\":\"Device not found in blocklist\"}"
+    );
+
+    return;
+  }
+
+  server.send(
+    200,
+    "application/json",
+    "{\"message\":\"Device unblocked successfully\"}"
+  );
+}
+
+// ---------------- UPDATE AP ----------------
+
+void handleAPUpdate() {
+
+  noCache();
+
+  if(!authenticated()) {
+    unauthorized();
+    return;
+  }
+
+  String ssid=server.arg("ssid");
+  String pass=server.arg("pass");
 
   ssid.trim();
 
-  if (ssid.length() < 1 || ssid.length() > 32) {
+  if(ssid.length()<1 || ssid.length()>32 ||
+     (pass.length()>0 && pass.length()<8) ||
+     pass.length()>63) {
 
     server.send(
       400,
       "application/json",
-      "{\"message\":\"Invalid SSID\"}"
+      "{\"message\":\"Invalid AP settings\"}"
     );
 
     return;
   }
 
-  if (pass.length() > 0 && pass.length() < 8) {
-
-    server.send(
-      400,
-      "application/json",
-      "{\"message\":\"Password must be 8+ characters or blank\"}"
-    );
-
-    return;
-  }
-
-  currentApSSID = ssid;
-  currentApPass = pass;
+  apSSID=ssid;
+  apPassword=pass;
 
   saveSettings();
 
-  bool result = startAccessPoint();
+  bool result=startAP();
 
-  if (!result) {
-
-    statusMsg = "AP restart failed";
+  if(!result) {
 
     server.send(
       500,
@@ -1745,57 +2137,57 @@ void handleApUpdate() {
     return;
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    enableNatRelay();
+  if(WiFi.status()==WL_CONNECTED) {
+    configureClientDNS();
   }
 
-  statusMsg = "AP updated successfully";
+  statusMessage="Access Point settings updated";
 
   server.send(
     200,
     "application/json",
-    "{\"message\":\"AP settings saved. Reconnect to the new network.\"}"
+    "{\"message\":\"AP updated. Reconnect using new credentials.\"}"
   );
 }
 
 // ---------------- ADMIN PASSWORD ----------------
 
-void handleAdminPass() {
+void handleAdminPassword() {
 
-  sendNoCache();
+  noCache();
 
-  if (!checkToken()) {
-    sendUnauthorized();
+  if(!authenticated()) {
+    unauthorized();
     return;
   }
 
-  String p = server.arg("pass");
+  String p=server.arg("pass");
 
-  if (p.length() < 8 || p.length() > 32) {
+  if(p.length()<8 || p.length()>32) {
 
     server.send(
       400,
       "application/json",
-      "{\"message\":\"Password must contain 8-32 characters\"}"
+      "{\"message\":\"Password must be 8-32 characters\"}"
     );
 
     return;
   }
 
-  adminPass = p;
+  adminPassword=p;
 
   saveSettings();
 
   server.send(
     200,
     "application/json",
-    "{\"message\":\"Admin password updated successfully\"}"
+    "{\"message\":\"Administrator password changed\"}"
   );
 }
 
-// =====================================================
+// ==========================================================
 // SETUP
-// =====================================================
+// ==========================================================
 
 void setup() {
 
@@ -1803,10 +2195,12 @@ void setup() {
 
   delay(300);
 
+  bootTime=millis();
+
   Serial.println();
-  Serial.println("=================================");
-  Serial.println(" CYBERRELAY D1 MINI NAT ROUTER");
-  Serial.println("=================================");
+  Serial.println("==================================");
+  Serial.println(" CYBERRELAY ROUTER V3.0");
+  Serial.println("==================================");
 
   Serial.printf(
     "Real Flash: %u bytes\n",
@@ -1818,35 +2212,26 @@ void setup() {
     ESP.getFlashChipSize()
   );
 
-  Serial.printf(
-    "Free Heap: %u bytes\n",
-    ESP.getFreeHeap()
-  );
-
-  // Load configuration
-
   loadSettings();
 
-  // WiFi configuration
+  randomSeed(ESP.getCycleCount());
 
   WiFi.persistent(false);
 
   WiFi.setAutoReconnect(true);
 
-  WiFi.mode(WIFI_AP_STA);
-
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
-  WiFi.softAPdisconnect(false);
+  WiFi.mode(WIFI_AP_STA);
 
   // Start AP
 
-  if (startAccessPoint()) {
+  if(startAP()) {
 
-    Serial.println("AP Started");
+    Serial.println("AP STARTED");
 
     Serial.print("SSID: ");
-    Serial.println(currentApSSID);
+    Serial.println(apSSID);
 
     Serial.print("IP: ");
     Serial.println(WiFi.softAPIP());
@@ -1856,122 +2241,150 @@ void setup() {
     Serial.println("AP START FAILED");
   }
 
-  // Start Web Server
+  // Register client connection event
 
-  server.on("/", HTTP_GET, handleRoot);
+  apConnectHandler=
+    WiFi.onSoftAPModeStationConnected(
+      onAPStationConnected
+    );
 
-  server.on("/api/login", HTTP_POST, handleLogin);
+  // Register routes
 
-  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/",HTTP_GET,handleRoot);
 
-  server.on("/api/scan", HTTP_GET, handleScan);
+  server.on("/api/login",HTTP_POST,handleLogin);
 
-  server.on("/api/sta", HTTP_POST, handleStaConnect);
+  server.on("/api/status",HTTP_GET,handleStatus);
+
+  server.on("/api/scan",HTTP_GET,handleScan);
+
+  server.on("/api/sta",HTTP_POST,handleConnect);
 
   server.on(
     "/api/sta/disconnect",
     HTTP_POST,
-    handleStaDisconnect
+    handleDisconnect
   );
 
-  server.on("/api/ap", HTTP_POST, handleApUpdate);
+  server.on(
+    "/api/device/block",
+    HTTP_POST,
+    handleBlock
+  );
+
+  server.on(
+    "/api/device/unblock",
+    HTTP_POST,
+    handleUnblock
+  );
+
+  server.on("/api/ap",HTTP_POST,handleAPUpdate);
 
   server.on(
     "/api/admin/pass",
     HTTP_POST,
-    handleAdminPass
+    handleAdminPassword
   );
 
   server.onNotFound([]() {
-
-    server.send(
-      404,
-      "application/json",
-      "{\"message\":\"Endpoint not found\"}"
-    );
-
+    server.send(404,"text/plain","404 Not Found");
   });
 
   server.begin();
 
-  Serial.println("Web Server Started");
+  Serial.println("WEB SERVER STARTED");
 
   Serial.println("Dashboard: http://192.168.77.1");
 
-  Serial.println("Waiting for upstream connection...");
-
+  Serial.println("Waiting for upstream Wi-Fi...");
 }
 
-// =====================================================
+// ==========================================================
 // MAIN LOOP
-// =====================================================
+// ==========================================================
 
 void loop() {
 
   server.handleClient();
 
-  wl_status_t state = WiFi.status();
+  // Handle delayed device deauthentication
 
-  // ---------------- CONNECTED ----------------
+  if(pendingDeauth) {
 
-  if (state == WL_CONNECTED) {
+    noInterrupts();
 
-    if (staConnectPending) {
+    uint8_t mac[6];
 
-      staConnectPending = false;
+    memcpy(mac,pendingMAC,6);
 
-      Serial.println("Upstream Connected");
+    pendingDeauth=false;
+
+    interrupts();
+
+    wifi_softap_deauth(mac);
+
+    Serial.print("REJECTED BLOCKED CLIENT: ");
+    Serial.println(macString(mac));
+  }
+
+  // Monitor upstream connection
+
+  wl_status_t state=WiFi.status();
+
+  if(state==WL_CONNECTED) {
+
+    if(connectPending) {
+
+      connectPending=false;
+
+      Serial.println("UPSTREAM CONNECTED");
 
       Serial.print("STA IP: ");
       Serial.println(WiFi.localIP());
 
-      Serial.print("Gateway: ");
+      Serial.print("GATEWAY: ");
       Serial.println(WiFi.gatewayIP());
 
       Serial.print("DNS: ");
       Serial.println(WiFi.dnsIP(0));
     }
 
-    if (!naptEnabled) {
-      enableNatRelay();
+    if(!naptActive) {
+      enableNAPT();
     }
 
-  }
+  } else {
 
-  // ---------------- DISCONNECTED ----------------
+    if(naptActive) {
 
-  else {
+      disableNAPT();
 
-    if (naptEnabled) {
-
-      disableNatRelay();
-
-      Serial.println("NAPT Disabled");
+      Serial.println("UPSTREAM LOST - NAPT OFF");
     }
 
-    if (
-      staConnectPending &&
-      millis() - lastConnectTry > CONNECT_TIMEOUT
+    if(
+      connectPending &&
+      millis()-connectStarted>CONNECT_TIMEOUT
     ) {
 
-      staConnectPending = false;
+      connectPending=false;
 
-      connState = "failed";
+      connectionState="failed";
 
-      if (state == WL_NO_SSID_AVAIL) {
+      if(state==WL_NO_SSID_AVAIL) {
 
-        statusMsg = "SSID not found";
+        statusMessage="SSID not found";
 
-      } else if (state == WL_CONNECT_FAILED) {
+      } else if(state==WL_CONNECT_FAILED) {
 
-        statusMsg = "Connection failed. Check credentials.";
+        statusMessage="Authentication failed. Check password.";
 
       } else {
 
-        statusMsg = "Connection timeout. Check Wi-Fi signal.";
+        statusMessage="Connection timeout. Check router signal.";
       }
 
-      Serial.println(statusMsg);
+      Serial.println(statusMessage);
     }
   }
 
