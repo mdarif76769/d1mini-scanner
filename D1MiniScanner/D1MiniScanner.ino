@@ -2,148 +2,257 @@
 #include <Adafruit_NeoMatrix.h>
 #include <Adafruit_NeoPixel.h>
 #include <ESP8266WiFi.h>
-#include <WiFiClient.h>
 #include <ESP8266WebServer.h>
 #include <WebSocketsServer.h>
 
-const char* ssid = "OMNI BOT";
-const char* password = "123456789";
+// ================= Wi-Fi AP Config =================
+const char* WIFI_SSID = "OMNI BOT";
+const char* WIFI_PASS = "123456789";
 
-volatile char Data = 'S';
-unsigned long lastMatrixUpdate = 0;
-const unsigned long matrixInterval = 120;
+// ================= Hardware Pins =================
+#define MATRIX_PIN D2
+#define MATRIX_W   4
+#define MATRIX_H   4
 
-#define PIN D2
+#define AIN1 D7
+#define AIN2 D8
+#define BIN1 D5
+#define BIN2 D6
+#define AIN3 D3
+#define AIN4 D4
 
+// ================= Objects =================
 Adafruit_NeoMatrix matrix = Adafruit_NeoMatrix(
-  4, 4, PIN,
+  MATRIX_W, MATRIX_H, MATRIX_PIN,
   NEO_MATRIX_BOTTOM + NEO_MATRIX_LEFT + NEO_MATRIX_COLUMNS + NEO_MATRIX_ZIGZAG,
   NEO_GRB + NEO_KHZ800
 );
 
-const uint16_t colors[] = {
-  matrix.Color(255, 0, 0),
-  matrix.Color(0, 255, 0),
-  matrix.Color(0, 0, 255)
-};
+ESP8266WebServer server(80);
+WebSocketsServer webSocket(81);
 
-#define AIN1 D7
-#define AIN2 D8
+// ================= State =================
+volatile char currentCmd = 'S';
+const char* activeLabel = "IDLE";
+unsigned long lastCmdTime = 0;
+const unsigned long CMD_TIMEOUT_MS = 1800; // সেফটি অটো-স্টপ
 
-#define BIN1 D5
-#define BIN2 D6
+unsigned long lastFaceTick = 0;
+const unsigned long FACE_TICK_MS = 140;
+int scrollX = MATRIX_W;
+uint8_t colorIdx = 0;
 
-#define AIN3 D3
-#define AIN4 D4
-
-static const char PROGMEM INDEX_HTML[] = R"rawliteral(
+// ================= Web UI (Cyberpunk Robot Deck) =================
+static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
-<html>
-  <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0">
-    <title>OMNI BOT</title>
-    <style>
-      body {
-        background-color: #343a40;
-        font-family: Arial, Helvetica, sans-serif;
-        color: #ffffff;
-        text-align: center;
-        margin: 16px;
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>OMNI BOT // Control Deck</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0f172a;
+      --cyan: #00f5d4;
+      --purple: #9b5de5;
+      --pink: #f15bb5;
+      --amber: #fee440;
+      --text: #e2e8f0;
+    }
+    * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: radial-gradient(circle at top, #131c31, var(--bg) 70%);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      display: flex;
+      justify-content: center;
+    }
+    .deck {
+      width: 100%;
+      max-width: 440px;
+      background: var(--panel);
+      border: 1px solid rgba(0, 245, 212, 0.25);
+      border-radius: 18px;
+      padding: 16px;
+      box-shadow: 0 0 30px rgba(0, 245, 212, 0.08);
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-weight: 800;
+      letter-spacing: 1.5px;
+      color: var(--cyan);
+      font-size: 18px;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(241, 91, 181, 0.16);
+      border: 1px solid var(--pink);
+      color: #ffd6ee;
+    }
+    .badge.ok {
+      background: rgba(0, 245, 212, 0.16);
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+    .telemetry {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #94a3b8;
+      background: #080d1a;
+      padding: 8px 12px;
+      border-radius: 10px;
+      margin-bottom: 14px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    button {
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 12px;
+      padding: 15px 8px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #070b14;
+      cursor: pointer;
+      transition: transform 0.08s ease;
+    }
+    button:active { transform: scale(0.95); }
+    .move { background: var(--cyan); }
+    .stop { background: var(--pink); color: #fff; }
+    .diag { background: var(--purple); color: #fff; }
+    .spin { background: var(--amber); }
+    .hint {
+      text-align: center;
+      font-size: 11px;
+      color: #64748b;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="deck">
+    <div class="header">
+      <div class="title">OMNI BOT</div>
+      <div id="conn" class="badge">OFFLINE</div>
+    </div>
+    <div class="telemetry">
+      <span>MODE: <strong id="mode">IDLE</strong></span>
+      <span>CMD: <strong id="cmd">S</strong></span>
+    </div>
+
+    <div class="grid-3">
+      <div></div>
+      <button class="move" data-cmd="F">FWD</button>
+      <div></div>
+
+      <button class="move" data-cmd="L">LEFT</button>
+      <button class="stop" data-cmd="S">STOP</button>
+      <button class="move" data-cmd="R">RIGHT</button>
+
+      <div></div>
+      <button class="move" data-cmd="B">BACK</button>
+      <div></div>
+    </div>
+
+    <div class="grid-2">
+      <button class="diag" data-cmd="a">FWD-LEFT</button>
+      <button class="diag" data-cmd="b">FWD-RIGHT</button>
+      <button class="diag" data-cmd="c">BACK-RIGHT</button>
+      <button class="diag" data-cmd="d">BACK-LEFT</button>
+    </div>
+
+    <div class="grid-3">
+      <button class="spin" data-cmd="o">CCW</button>
+      <div></div>
+      <button class="spin" data-cmd="f">CW</button>
+    </div>
+
+    <div class="hint">Hold to move • Auto-stop safety enabled</div>
+  </div>
+
+  <script>
+    let ws;
+    let activeTimer = null;
+    const connEl = document.getElementById('conn');
+    const modeEl = document.getElementById('mode');
+    const cmdEl = document.getElementById('cmd');
+
+    function connectWS() {
+      const host = location.hostname || '192.168.4.1';
+      ws = new WebSocket('ws://' + host + ':81/');
+      ws.onopen = () => {
+        connEl.textContent = 'ONLINE';
+        connEl.classList.add('ok');
+      };
+      ws.onclose = () => {
+        connEl.textContent = 'OFFLINE';
+        connEl.classList.remove('ok');
+        setTimeout(connectWS, 1200);
+      };
+      ws.onmessage = (ev) => {
+        cmdEl.textContent = ev.data;
+        modeEl.textContent = ev.data === 'S' ? 'IDLE' : 'ACTIVE';
+      };
+    }
+
+    function sendCmd(c) {
+      cmdEl.textContent = c;
+      modeEl.textContent = c === 'S' ? 'IDLE' : 'ACTIVE';
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(c);
       }
-      .grid {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 10px;
-        max-width: 420px;
-        margin: 0 auto 14px auto;
-      }
-      .grid-4 {
-        display: grid;
-        grid-template-columns: repeat(2, 1fr);
-        gap: 10px;
-        max-width: 420px;
-        margin: 0 auto 14px auto;
-      }
-      .button {
-        border: none;
-        color: #000000;
-        padding: 16px;
-        font-size: 15px;
-        font-weight: bold;
-        cursor: pointer;
-        border-radius: 12px;
-        width: 100%;
-      }
-      .red { background-color: #ff6b6b; }
-      .green { background-color: #51cf66; }
-      .yellow { background-color: #ffd43b; }
-      .blue { background-color: #74c0fc; }
-      #status { font-size: 14px; margin-bottom: 12px; color: #ced4da; }
-    </style>
-    <script>
-      var websock;
-      function start() {
-        var host = window.location.hostname || '192.168.4.1';
-        websock = new WebSocket('ws://' + host + ':81/');
-        websock.onopen = function() {
-          document.getElementById('status').innerText = 'Connected';
-        };
-        websock.onclose = function() {
-          document.getElementById('status').innerText = 'Disconnected - retrying...';
-          setTimeout(start, 1500);
-        };
-        websock.onerror = function(evt) {
-          console.log(evt);
-        };
-      }
-      function buttonclick(e) {
-        if (websock && websock.readyState === WebSocket.OPEN) {
-          websock.send(e.id);
+    }
+
+    document.querySelectorAll('button[data-cmd]').forEach(btn => {
+      const cmd = btn.dataset.cmd;
+      const startMove = (e) => {
+        e.preventDefault();
+        sendCmd(cmd);
+        if (cmd !== 'S') {
+          clearInterval(activeTimer);
+          activeTimer = setInterval(() => sendCmd(cmd), 350);
         }
-      }
-    </script>
-  </head>
-  <body onload="start();">
-    <h2>OMNI BOT</h2>
-    <div id="status">Connecting...</div>
+      };
+      const stopMove = (e) => {
+        e.preventDefault();
+        clearInterval(activeTimer);
+        if (cmd !== 'S') sendCmd('S');
+      };
 
-    <div class="grid">
-      <div></div>
-      <button id="F" type="button" onclick="buttonclick(this);" class="button green">Forward</button>
-      <div></div>
+      btn.addEventListener('pointerdown', startMove);
+      btn.addEventListener('pointerup', stopMove);
+      btn.addEventListener('pointerleave', stopMove);
+      btn.addEventListener('pointercancel', stopMove);
+    });
 
-      <button id="L" type="button" onclick="buttonclick(this);" class="button green">Left</button>
-      <button id="S" type="button" onclick="buttonclick(this);" class="button red">Stop</button>
-      <button id="R" type="button" onclick="buttonclick(this);" class="button green">Right</button>
-
-      <div></div>
-      <button id="B" type="button" onclick="buttonclick(this);" class="button green">Backward</button>
-      <div></div>
-    </div>
-
-    <div class="grid-4">
-      <button id="a" type="button" onclick="buttonclick(this);" class="button blue">Forward Right</button>
-      <button id="b" type="button" onclick="buttonclick(this);" class="button blue">Forward Left</button>
-      <button id="c" type="button" onclick="buttonclick(this);" class="button blue">Backward Right</button>
-      <button id="d" type="button" onclick="buttonclick(this);" class="button blue">Backward Left</button>
-    </div>
-
-    <div class="grid">
-      <button id="o" type="button" onclick="buttonclick(this);" class="button yellow">CCW</button>
-      <div></div>
-      <button id="f" type="button" onclick="buttonclick(this);" class="button yellow">CW</button>
-    </div>
-  </body>
+    connectWS();
+  </script>
+</body>
 </html>
 )rawliteral";
 
-WebSocketsServer webSocket = WebSocketsServer(81);
-ESP8266WebServer server(80);
-
-int x = 4;
-int pass = 0;
-
-void setMotors(int a1, int a2, int b1, int b2, int a3, int a4) {
+// ================= Motor Helpers =================
+void writeMotors(uint8_t a1, uint8_t a2, uint8_t b1, uint8_t b2, uint8_t a3, uint8_t a4) {
   digitalWrite(AIN1, a1);
   digitalWrite(AIN2, a2);
   digitalWrite(BIN1, b1);
@@ -152,53 +261,68 @@ void setMotors(int a1, int a2, int b1, int b2, int a3, int a4) {
   digitalWrite(AIN4, a4);
 }
 
-void renderFace(const char* text, int yPos) {
+void applyDrive(char cmd) {
+  switch (cmd) {
+    case 'F': activeLabel = "FORWARD";  writeMotors(HIGH, LOW,  HIGH, LOW,  LOW,  LOW);  break;
+    case 'B': activeLabel = "BACKWARD"; writeMotors(LOW,  HIGH, LOW,  HIGH, LOW,  LOW);  break;
+    case 'L': activeLabel = "LEFT";     writeMotors(HIGH, LOW,  LOW,  HIGH, HIGH, LOW);  break;
+    case 'R': activeLabel = "RIGHT";    writeMotors(LOW,  HIGH, HIGH, LOW,  LOW,  HIGH); break;
+    case 'o': activeLabel = "SPIN-CCW"; writeMotors(HIGH, LOW,  LOW,  HIGH, LOW,  HIGH); break;
+    case 'f': activeLabel = "SPIN-CW";  writeMotors(LOW,  HIGH, HIGH, LOW,  HIGH, LOW);  break;
+    case 'a': activeLabel = "FWD-L";    writeMotors(HIGH, LOW,  LOW,  LOW,  HIGH, LOW);  break;
+    case 'b': activeLabel = "FWD-R";    writeMotors(LOW,  LOW,  HIGH, LOW,  LOW,  HIGH); break;
+    case 'c': activeLabel = "BACK-R";   writeMotors(LOW,  HIGH, LOW,  LOW,  LOW,  HIGH); break;
+    case 'd': activeLabel = "BACK-L";   writeMotors(LOW,  LOW,  LOW,  HIGH, HIGH, LOW);  break;
+    case 'S':
+    default:  activeLabel = "IDLE";     writeMotors(LOW,  LOW,  LOW,  LOW,  LOW,  LOW);  break;
+  }
+}
+
+// ================= Matrix Face Renderer =================
+uint16_t faceColor() {
+  switch (currentCmd) {
+    case 'S': return matrix.Color(0, 245, 212);   // Cyan (Idle)
+    case 'o':
+    case 'f': return matrix.Color(255, 210, 0);   // Amber (Spin)
+    default:  return matrix.Color(255, 60, 175);  // Neon Pink (Move)
+  }
+}
+
+void updateMatrixFace() {
   unsigned long now = millis();
-  if (now - lastMatrixUpdate < matrixInterval) return;
-  lastMatrixUpdate = now;
+  if (now - lastFaceTick < FACE_TICK_MS) return;
+  lastFaceTick = now;
+
+  const char* glyph = (currentCmd == 'S') ? "---" : (currentCmd == 'o' || currentCmd == 'f') ? "ooo" : "^^^";
+  int yPos = (currentCmd == 'S') ? -1 : 1;
 
   matrix.fillScreen(0);
-  matrix.setCursor(x, yPos);
-  matrix.print(text);
+  matrix.setTextColor(faceColor());
+  matrix.setCursor(scrollX, yPos);
+  matrix.print(glyph);
 
-  if (--x < -36) {
-    x = matrix.width();
-    if (++pass >= 3) pass = 0;
-    matrix.setTextColor(matrix.Color(255, 0, 255));
+  if (--scrollX < -24) {
+    scrollX = MATRIX_W;
+    colorIdx = (colorIdx + 1) % 3;
   }
   matrix.show();
 }
 
-void face1() { renderFace("-----------", -1); }
-void face2() { renderFace("^^^^^^^^^", 1); }
-
-void stopBot()     { face1(); setMotors(LOW, LOW, LOW, LOW, LOW, LOW); }
-void backword()    { face2(); setMotors(LOW, HIGH, LOW, HIGH, LOW, LOW); }
-void forword()     { face2(); setMotors(HIGH, LOW, HIGH, LOW, LOW, LOW); }
-void left()        { face2(); setMotors(HIGH, LOW, LOW, HIGH, HIGH, LOW); }
-void right()       { face2(); setMotors(LOW, HIGH, HIGH, LOW, LOW, HIGH); }
-void cw()          { face2(); setMotors(LOW, HIGH, HIGH, LOW, HIGH, LOW); }
-void ccw()         { face2(); setMotors(HIGH, LOW, LOW, HIGH, LOW, HIGH); }
-void br()          { face2(); setMotors(LOW, HIGH, LOW, LOW, LOW, HIGH); }
-void fl()          { face2(); setMotors(HIGH, LOW, LOW, LOW, HIGH, LOW); }
-void bl()          { face2(); setMotors(LOW, LOW, LOW, HIGH, HIGH, LOW); }
-void fr()          { face2(); setMotors(LOW, LOW, HIGH, LOW, LOW, HIGH); }
-
-void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
+// ================= WebSocket Event =================
+void onWsEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
-    case WStype_DISCONNECTED:
-      break;
-    case WStype_CONNECTED:
-      break;
     case WStype_TEXT:
       if (length > 0) {
-        Data = (char)payload[0];
-        Serial.println(Data);
-        webSocket.broadcastTXT(payload, length);
+        currentCmd = (char)payload[0];
+        lastCmdTime = millis();
+        applyDrive(currentCmd);
+        Serial.printf("[WS #%u] CMD: %c (%s)\n", num, currentCmd, activeLabel);
+        webSocket.broadcastTXT((uint8_t*)&currentCmd, 1);
       }
       break;
-    case WStype_BIN:
-      webSocket.sendBIN(num, payload, length);
+    case WStype_DISCONNECTED:
+      currentCmd = 'S';
+      applyDrive('S');
       break;
     default:
       break;
@@ -206,57 +330,45 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
 }
 
 void setup() {
-  Serial.begin(9600);
+  Serial.begin(115200);
 
-  pinMode(AIN1, OUTPUT);
-  pinMode(AIN2, OUTPUT);
-  pinMode(BIN1, OUTPUT);
-  pinMode(BIN2, OUTPUT);
-  pinMode(AIN3, OUTPUT);
-  pinMode(AIN4, OUTPUT);
-  setMotors(LOW, LOW, LOW, LOW, LOW, LOW);
+  pinMode(AIN1, OUTPUT); pinMode(AIN2, OUTPUT);
+  pinMode(BIN1, OUTPUT); pinMode(BIN2, OUTPUT);
+  pinMode(AIN3, OUTPUT); pinMode(AIN4, OUTPUT);
+  applyDrive('S');
 
   matrix.begin();
   matrix.setTextWrap(false);
-  matrix.setBrightness(20);
-  matrix.setTextColor(colors[0]);
-  x = matrix.width();
+  matrix.setBrightness(24);
+  matrix.fillScreen(0);
+  matrix.show();
 
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(ssid, password);
+  WiFi.softAP(WIFI_SSID, WIFI_PASS);
 
-  IPAddress myIP = WiFi.softAPIP();
   Serial.println();
-  Serial.print("Connected to ");
-  Serial.println(ssid);
-  Serial.print("IP address: ");
-  Serial.println(myIP);
+  Serial.print("AP SSID: "); Serial.println(WIFI_SSID);
+  Serial.print("AP IP  : "); Serial.println(WiFi.softAPIP());
 
   server.on("/", []() {
     server.send_P(200, "text/html", INDEX_HTML);
   });
-
   server.begin();
+
   webSocket.begin();
-  webSocket.onEvent(webSocketEvent);
+  webSocket.onEvent(onWsEvent);
+  lastCmdTime = millis();
 }
 
 void loop() {
-  webSocket.loop();
   server.handleClient();
+  webSocket.loop();
 
-  switch (Data) {
-    case 'a': fl(); break;
-    case 'b': fr(); break;
-    case 'c': br(); break;
-    case 'd': bl(); break;
-    case 'o': ccw(); break;
-    case 'f': cw(); break;
-    case 'F': forword(); break;
-    case 'B': backword(); break;
-    case 'R': right(); break;
-    case 'L': left(); break;
-    case 'S': stopBot(); break;
-    default:  stopBot(); break;
+  if (currentCmd != 'S' && (millis() - lastCmdTime > CMD_TIMEOUT_MS)) {
+    currentCmd = 'S';
+    applyDrive('S');
+    webSocket.broadcastTXT((uint8_t*)"S", 1);
   }
+
+  updateMatrixFace();
 }
